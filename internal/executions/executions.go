@@ -192,6 +192,7 @@ type TokenExchanger interface {
 }
 
 type Service struct {
+	check     *delegatedCheck
 	store     *storage.Store
 	registry  *handlers.Registry
 	exchanger TokenExchanger
@@ -218,12 +219,22 @@ type Claim struct {
 // Poll asks the durable queue for one execution. ErrNotFound means the queue
 // is currently empty and is intentionally not a service failure.
 func (s *Service) Poll(ctx context.Context, workerID string, leaseTTL time.Duration) (Claim, error) {
+	if s.check != nil {
+		return Claim{}, errors.New("delegated execution requires internal worker")
+	}
 	if workerID == "" {
 		return Claim{}, errors.New("worker_id is required")
 	}
 	request, lease, err := s.store.ClaimNext(ctx, workerID, leaseTTL)
 	if err != nil {
 		return Claim{}, err
+	}
+	if _, marked := delegatedRef(request.SubjectRef); marked {
+		_, err := s.finishLease(ctx, lease, lease.ExecutionID, nil, &handlers.Error{Class: "authorization_denied", Message: "delegated check unavailable"}, lease.AttemptNumber)
+		if err != nil {
+			return Claim{}, err
+		}
+		return Claim{}, errors.New("delegated check unavailable")
 	}
 	return Claim{Request: fromRecord(request), Lease: lease}, nil
 }
@@ -320,6 +331,9 @@ func (s *Service) SetCallbackTarget(url string) { s.store.SetCallbackTarget(url)
 
 func (s *Service) Submit(ctx context.Context, request ExecutionRequest) (Execution, error) {
 	request = s.normalizeRequest(request)
+	if err := s.bindReference(&request); err != nil {
+		return Execution{}, err
+	}
 	if err := validate(request); err != nil {
 		return Execution{}, err
 	}
@@ -558,7 +572,12 @@ func (s *Service) executeClaim(ctx context.Context, request ExecutionRequest, le
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
+	guard := s.attemptGuard(&request)
 	for attempt := lease.AttemptNumber; attempt <= maxAttempts; attempt++ {
+		if denial := guard(callCtx); denial != nil {
+			_, err = s.finishLease(ctx, lease, lease.ExecutionID, nil, denial, attempt)
+			return err
+		}
 		result, execErr := handler.Execute(callCtx, handlers.Request{ExecutionID: lease.ExecutionID, ExecutionRequestID: request.ExecutionRequestID, WorkspaceID: request.WorkspaceID, WorkflowKey: request.WorkflowKey, WorkflowVersion: request.WorkflowVersion, WorkflowInstanceID: request.WorkflowInstanceID, TaskID: request.TaskID, NodeKey: request.NodeKey, HandlerKey: request.HandlerKey, HandlerVersion: request.HandlerVersion, OperationKey: request.OperationKey, ConnectionID: request.ConnectionID, CredentialRevision: request.CredentialRevision, CredentialRef: request.CredentialRef, ExpiresAt: request.ExpiresAt, SubjectRef: request.SubjectRef, InputRef: request.InputRef, DeadlineAt: request.DeadlineAt, AttemptNumber: attempt, LeaseID: lease.ID, FencingToken: lease.FencingToken, IdempotencyKey: request.IdempotencyKey, ActorType: request.Actor.Type, ActorID: request.Actor.ID, Input: request.Input})
 		if execErr == nil {
 			if len(result.Output) > 0 && !json.Valid(result.Output) {
@@ -601,6 +620,9 @@ func (s *Service) executeClaim(ctx context.Context, request ExecutionRequest, le
 // with the requested retry policy, and returns the existing execution for duplicates.
 func (s *Service) SubmitAndExecute(ctx context.Context, request ExecutionRequest) (Execution, error) {
 	request = s.normalizeRequest(request)
+	if err := s.bindReference(&request); err != nil {
+		return Execution{}, err
+	}
 	if err := validate(request); err != nil {
 		return Execution{}, err
 	}
@@ -712,7 +734,11 @@ func (s *Service) SubmitAndExecute(ctx context.Context, request ExecutionRequest
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
+	guard := s.attemptGuard(&request)
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if denial := guard(executionContext); denial != nil {
+			return s.finishLease(ctx, lease, executionID, nil, denial, attempt)
+		}
 		result, executeErr := handler.Execute(executionContext, handlers.Request{
 			ExecutionID: executionID, ExecutionRequestID: request.ExecutionRequestID, WorkspaceID: request.WorkspaceID,
 			WorkflowKey: request.WorkflowKey, WorkflowVersion: request.WorkflowVersion, WorkflowInstanceID: request.WorkflowInstanceID, TaskID: request.TaskID, NodeKey: request.NodeKey, HandlerKey: request.HandlerKey,

@@ -1,5 +1,8 @@
 # External credential provider execution
 
+> Historical workflow only. The current server does not implement the shared-token
+> authentication or legacy routes described below. Protect it with an authenticated, authorized gateway.
+
 An external credential provider manages users' SaaS accounts, API keys, OAuth
 tokens, account identity, consent, refresh, and revocation. Conductor requests
 credentials for an explicitly approved connection and executes the selected SaaS

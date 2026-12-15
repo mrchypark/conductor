@@ -4,15 +4,13 @@ Run commands from the Conductor repository root.
 
 ## Common prerequisites
 
-Function registration changes the executable surface and is disabled unless
-`CONDUCTOR_SERVICE_TOKEN` is configured. Never paste the token into a tracked
-file.
+Function registration changes the executable surface. Outside isolated loopback
+tests, use a gateway that authenticates callers and authorizes registration.
 
 For local API testing, start an isolated server in one terminal:
 
 ```bash
 task_data_dir=$(mktemp -d)
-CONDUCTOR_SERVICE_TOKEN=local-skill-token \
 CONDUCTOR_WORKER_ID=local-skill-worker \
 go run ./cmd/conductor -db "$task_data_dir" -addr 127.0.0.1:18080
 ```
@@ -21,11 +19,7 @@ Use these variables in another terminal:
 
 ```bash
 export CONDUCTOR_URL=http://127.0.0.1:18080
-export CONDUCTOR_SERVICE_TOKEN=local-skill-token
 ```
-
-The fixed example token is only for the isolated local process. Use an injected
-secret for any shared environment.
 
 For a local unauthenticated OCI registry:
 
@@ -50,7 +44,6 @@ Minimal definition and registration:
 
 ```bash
 curl --fail-with-body -X POST "$CONDUCTOR_URL/v1/handlers" \
-  -H "Authorization: Bearer $CONDUCTOR_SERVICE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "kind": "kavun",
@@ -151,7 +144,6 @@ by `oras resolve`:
 
 ```bash
 curl --fail-with-body -X POST "$CONDUCTOR_URL/v1/handlers" \
-  -H "Authorization: Bearer $CONDUCTOR_SERVICE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "kind": "wasm",
@@ -182,7 +174,6 @@ Use a unique execution request and idempotency key for every smoke test:
 ```bash
 smoke_id="skill-smoke-$(date +%s)-$$"
 curl --fail-with-body -X POST "$CONDUCTOR_URL/v1/executions" \
-  -H "Authorization: Bearer $CONDUCTOR_SERVICE_TOKEN" \
   -H 'Content-Type: application/json' \
   -d "{
     \"execution_request_id\": \"$smoke_id\",

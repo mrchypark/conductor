@@ -24,7 +24,7 @@ limits, and smoke-test procedure.
 
 - Treat `handler_key@version` as immutable. Any source, schema, limit, ABI, or
   artifact change gets a new version.
-- Register only through a service-authenticated endpoint.
+- Outside isolated loopback tests, register through an authenticated, authorized gateway.
 - For WASM, use an allowlisted OCI registry and a `sha256` manifest reference;
   never deploy by mutable tag or store `.wasm` bytes in Rhiza.
 - Keep OCI transport on HTTPS. Set `CONDUCTOR_WASM_REGISTRY_PLAIN_HTTP=true`

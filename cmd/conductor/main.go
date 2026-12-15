@@ -199,6 +199,15 @@ func main() {
 		log.Fatal(err)
 	}
 	service.SetCallbackTarget(os.Getenv("CONDUCTOR_CALLBACK_URL"))
+	if raw, enabled := os.LookupEnv("CONDUCTOR_DELEGATED_CHECK"); enabled {
+		var cfg executions.DelegatedCheckConfig
+		if json.Unmarshal([]byte(raw), &cfg) != nil {
+			log.Fatal("delegated check requires a JSON binding")
+		}
+		if err := service.EnableDelegatedCheck(cfg, os.Getenv("CONDUCTOR_DELEGATED_CLIENT_SECRET"), os.Getenv("CONDUCTOR_DELEGATED_APP_KEY")); err != nil {
+			log.Fatal(err)
+		}
+	}
 
 	var goauthyClient *ampconnectors.GoauthyClient
 	if goauthyURL := strings.TrimSpace(os.Getenv("CONDUCTOR_GOAUTHY_BASE_URL")); goauthyURL != "" {
