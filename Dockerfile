@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
-FROM --platform=$BUILDPLATFORM golang:1.27.1-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ cmd/
 COPY internal/ internal/
-# LatticeDB v0.10.0 is pure Go; no CGO or native runtime libraries are needed.
+# Rhiza v0.48.7 is pure Go; no CGO or native runtime libraries are needed.
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -o /conductor ./cmd/conductor
 
 FROM alpine:3.22

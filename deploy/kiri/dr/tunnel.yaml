@@ -1,0 +1,26 @@
+# Only the tunnel sees the short-lived Kubernetes credential. No access
+# to Secrets, pod exec, other namespaces or a different SQL voter.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: APP_NAME}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: APP_NAME}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [SQL_POD]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/portforward]
+    resourceNames: [SQL_POD]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: APP_NAME}
+subjects:
+  - {kind: ServiceAccount, name: APP_NAME, namespace: NS_ID}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: APP_NAME}

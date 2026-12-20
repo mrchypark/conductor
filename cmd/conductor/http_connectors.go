@@ -1,12 +1,33 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/amp-labs/connectors/providers"
+	"github.com/mrchypark/conductor/internal/storage"
 )
+
+func customLookup(store *storage.Store) func(context.Context, string, string) (*providers.ProviderInfo, error) {
+	return func(ctx context.Context, workspaceID, name string) (*providers.ProviderInfo, error) {
+		record, err := store.GetCustomConnector(ctx, workspaceID, name)
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var info providers.ProviderInfo
+		if err := json.Unmarshal(record.ProviderInfoJSON, &info); err != nil {
+			return nil, err
+		}
+		return &info, nil
+	}
+}
 
 type customConnectorRequest struct {
 	Name        string                    `json:"name"`
@@ -20,21 +41,39 @@ type customConnectorRequest struct {
 	Support     providers.Support         `json:"support,omitempty"`
 }
 
-func (s *server) listConnectors(w http.ResponseWriter, _ *http.Request, workspaceID string) {
+func (s *server) listConnectors(w http.ResponseWriter, r *http.Request, workspaceID string) {
 	if s.catalog == nil {
 		writeError(w, http.StatusServiceUnavailable, "connector catalog unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, s.catalog.NamesForWorkspace(workspaceID))
+	if workspaceID == "" || s.store == nil {
+		writeJSON(w, http.StatusOK, s.catalog.NamesForWorkspace(workspaceID))
+		return
+	}
+	records, err := s.store.ListCustomConnectors(r.Context(), workspaceID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "connector catalog unavailable")
+		return
+	}
+	names := s.catalog.Names()
+	for _, record := range records {
+		names = append(names, record.ProviderKey)
+	}
+	slices.Sort(names)
+	writeJSON(w, http.StatusOK, slices.Compact(names))
 }
 
-func (s *server) getConnector(w http.ResponseWriter, _ *http.Request, workspaceID, provider string) {
+func (s *server) getConnector(w http.ResponseWriter, r *http.Request, workspaceID, provider string) {
 	if provider == "" || strings.Contains(provider, "/") || s.catalog == nil {
 		writeError(w, http.StatusNotFound, "connector not found")
 		return
 	}
-	info, err := s.catalog.InfoForWorkspace(workspaceID, provider)
+	info, err := s.catalog.Resolve(r.Context(), workspaceID, provider)
 	if err != nil {
+		if !errors.Is(err, providers.ErrProviderNotFound) {
+			writeError(w, http.StatusServiceUnavailable, "connector catalog unavailable")
+			return
+		}
 		writeError(w, http.StatusNotFound, "connector not found")
 		return
 	}

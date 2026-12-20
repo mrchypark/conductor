@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: floci
+  labels: {app: floci}
+spec:
+  enableServiceLinks: false
+  automountServiceAccountToken: false
+  containers:
+    - name: floci
+      readinessProbe:
+        tcpSocket: {port: 4566}
+        periodSeconds: 2
+      image: floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5
+---
+apiVersion: v1
+kind: Service
+metadata: {name: floci}
+spec:
+  selector: {app: floci}
+  ports: [{port: 4566}]

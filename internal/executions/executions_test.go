@@ -619,6 +619,9 @@ func TestExternalWorkerFailureSchedulesRetry(t *testing.T) {
 	if err != nil || e.Status != "retry_wait" {
 		t.Fatalf("retry was not scheduled: %+v %v", e, err)
 	}
+	if _, err := store.ActiveLease(t.Context(), claim.Lease.ExecutionID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("retry retained an active lease: %v", err)
+	}
 	time.Sleep(5 * time.Millisecond)
 	claim, err = service.Poll(context.Background(), "worker-1", time.Minute)
 	if err != nil || claim.Lease.AttemptNumber != 2 {

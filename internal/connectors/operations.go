@@ -166,8 +166,11 @@ func (c *Catalog) ExecuteProxyCall(ctx context.Context, workspaceID, credentialR
 	if parts := strings.Split(operation, "."); len(parts) > 1 {
 		operation = parts[len(parts)-1]
 	}
-	info, err := c.InfoForWorkspace(workspaceID, input.Provider)
+	info, err := c.Resolve(ctx, workspaceID, input.Provider)
 	if err != nil {
+		if !errors.Is(err, providers.ErrProviderNotFound) {
+			return nil, connectorError(err)
+		}
 		return nil, &handlers.Error{Class: "not_found", Message: fmt.Sprintf("unknown provider %q", input.Provider)}
 	}
 	var creds Credentials
@@ -200,7 +203,7 @@ func (c *Catalog) ExecuteProxyCall(ctx context.Context, workspaceID, credentialR
 	if httpClient == nil {
 		httpClient = NewSSRFSafeHTTPClient(nil, false)
 	}
-	conn, err := c.NewWithModuleForWorkspace(ctx, workspaceID, input.Provider, input.Module, httpClient, workspaceID, creds.Metadata, creds)
+	conn, err := c.newResolved(ctx, info, input.Provider, input.Module, httpClient, workspaceID, creds.Metadata, creds)
 	if err != nil {
 		return nil, connectorError(err)
 	}
@@ -299,7 +302,27 @@ func dispatchConnector(ctx context.Context, conn amp.Connector, operation string
 		for _, field := range input.Fields {
 			fields[field] = struct{}{}
 		}
-		result, err := reader.Read(ctx, common.ReadParams{ObjectName: input.ObjectName, Fields: fields, Filter: input.Filter, NextPage: common.NextPageToken(input.NextPage)})
+		params := common.ReadParams{ObjectName: input.ObjectName, Fields: fields, NextPage: common.NextPageToken(input.NextPage)}
+		if input.Filter != "" {
+			validator, ok := conn.(amp.RawFilterConnector)
+			if !ok {
+				return handlers.Result{}, unsupported("raw filter")
+			}
+			filter := common.RawFilter{Filter: input.Filter}
+			switch provider := conn.Provider(); {
+			case providers.IsSalesforce(provider):
+				filter.Type = "soql"
+			case provider == providers.Marketo:
+				filter.Type = "activityTypeIds"
+			default:
+				return handlers.Result{}, unsupported("raw filter")
+			}
+			if err := validator.ValidateRawFilter(filter); err != nil {
+				return handlers.Result{}, &handlers.Error{Class: "invalid_input", Message: err.Error()}
+			}
+			params.RawFilter = &filter
+		}
+		result, err := reader.Read(ctx, params)
 		if err != nil {
 			return handlers.Result{}, connectorError(err)
 		}

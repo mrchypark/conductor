@@ -24,10 +24,12 @@ import (
 )
 
 type Catalog struct {
-	mu       sync.RWMutex
-	infos    map[string]providers.ProviderInfo
-	custom   map[string]map[string]providers.ProviderInfo
-	business *BusinessClient
+	mu            sync.RWMutex
+	infos         map[string]providers.ProviderInfo
+	custom        map[string]map[string]providers.ProviderInfo
+	business      *BusinessClient
+	lookup        func(context.Context, string, string) (*providers.ProviderInfo, error)
+	allowInsecure bool
 }
 
 func init() {
@@ -84,7 +86,29 @@ func (c *Catalog) Info(name string, vars ...catalogreplacer.CatalogVariable) (*p
 	return c.InfoForWorkspace("", name, vars...)
 }
 
-func (c *Catalog) RegisterCustom(workspaceID, name string, info providers.ProviderInfo, allowInsecureHTTP bool) error {
+// SetCustomLookup installs the authoritative workspace lookup before serving.
+func (c *Catalog) SetCustomLookup(lookup func(context.Context, string, string) (*providers.ProviderInfo, error), allowInsecure bool) {
+	c.lookup, c.allowInsecure = lookup, allowInsecure
+}
+
+func (c *Catalog) Resolve(ctx context.Context, workspaceID, name string) (*providers.ProviderInfo, error) {
+	if workspaceID == "" || c.lookup == nil {
+		return c.InfoForWorkspace(workspaceID, name)
+	}
+	info, err := c.lookup(ctx, workspaceID, name)
+	if err != nil {
+		return nil, err
+	}
+	if info == nil {
+		return c.Info(name)
+	}
+	if err := validateCustom(workspaceID, name, info, c.allowInsecure); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+func validateCustom(workspaceID, name string, info *providers.ProviderInfo, allowInsecureHTTP bool) error {
 	if workspaceID == "" || name == "" {
 		return errors.New("workspace_id and provider name are required")
 	}
@@ -99,6 +123,13 @@ func (c *Catalog) RegisterCustom(workspaceID, name string, info providers.Provid
 		info.AuthType = providers.None
 	}
 	info.Name = name
+	return nil
+}
+
+func (c *Catalog) RegisterCustom(workspaceID, name string, info providers.ProviderInfo, allowInsecureHTTP bool) error {
+	if err := validateCustom(workspaceID, name, &info, allowInsecureHTTP); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.custom == nil {
@@ -177,10 +208,14 @@ func (c *Catalog) NewWithModule(ctx context.Context, name, module string, client
 }
 
 func (c *Catalog) NewWithModuleForWorkspace(ctx context.Context, scopeWorkspace, name, module string, client *http.Client, workspace string, metadata map[string]string, creds Credentials) (amp.Connector, error) {
-	info, err := c.InfoForWorkspace(scopeWorkspace, name)
+	info, err := c.Resolve(ctx, scopeWorkspace, name)
 	if err != nil {
 		return nil, err
 	}
+	return c.newResolved(ctx, info, name, module, client, workspace, metadata, creds)
+}
+
+func (c *Catalog) newResolved(ctx context.Context, info *providers.ProviderInfo, name, module string, client *http.Client, workspace string, metadata map[string]string, creds Credentials) (amp.Connector, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}

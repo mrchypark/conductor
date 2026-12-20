@@ -62,7 +62,7 @@ func (s *Store) ListCustomConnectors(ctx context.Context, workspaceID string) ([
 }
 
 func (s *Store) ListAllCustomConnectors(ctx context.Context) ([]CustomConnectorRecord, error) {
-	rows, err := s.db.Query(ctx, `SELECT workspace_id,provider_key,provider_info_json,created_at,updated_at FROM custom_connectors ORDER BY workspace_id,provider_key`)
+	rows, err := s.db.StartupQuery(ctx, `SELECT workspace_id,provider_key,provider_info_json,created_at,updated_at FROM custom_connectors ORDER BY workspace_id,provider_key`)
 	if err != nil {
 		return nil, err
 	}

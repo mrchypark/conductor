@@ -49,12 +49,35 @@ type ExecutionEventRecord struct {
 }
 
 func (s *Store) CreateExecution(ctx context.Context, r ExecutionRequestRecord, executionID string) (bool, error) {
+	return s.createExecution(ctx, r, executionID, nil)
+}
+
+// CreateInlineExecution never exposes a synchronous request to polling workers.
+// Only the winning submission creates the first lease and started event.
+func (s *Store) CreateInlineExecution(ctx context.Context, r ExecutionRequestRecord, executionID string, ttl time.Duration) (bool, LeaseRecord, error) {
+	if ttl <= 0 {
+		return false, LeaseRecord{}, errors.New("inline lease TTL must be positive")
+	}
+	r.DelegationToken = nil
+	lease := LeaseRecord{ExecutionID: executionID, WorkerID: "inline:" + executionID, AttemptNumber: 1, FencingToken: 1, ExpiresAt: time.Now().UTC().Add(ttl)}
+	created, err := s.createExecution(ctx, r, executionID, &lease)
+	if !created || err != nil {
+		return false, LeaseRecord{}, err
+	}
+	return true, lease, nil
+}
+
+func (s *Store) createExecution(ctx context.Context, r ExecutionRequestRecord, executionID string, inline *LeaseRecord) (bool, error) {
 	claim, e := opaque()
 	if e != nil {
 		return false, e
 	}
 	t := now()
 	status := "queued"
+	if inline != nil {
+		status = "running"
+		inline.ID = "lease_" + claim
+	}
 	reqPayload := []byte("{}")
 	if r.CausationID != "" || r.AttemptID != "" {
 		meta := map[string]string{}
@@ -74,6 +97,11 @@ func (s *Store) CreateExecution(ctx context.Context, r ExecutionRequestRecord, e
 		stm(`INSERT INTO execution_request_credentials(execution_request_id,connection_id,credential_revision) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM submission_claims WHERE request_id=? AND claim_id=?)`, r.ID, r.ConnectionID, r.CredentialRevision, r.ID, claim),
 		stm(`INSERT INTO executions(id,execution_request_id,status,handler_key,handler_version,operation_key,connection_id,input,output,error_class,error_message,error_retryable,created_at,updated_at,workspace_id,priority,expires_at) SELECT ?,?,?,?,?,?,?,?,'','','',0,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM submission_claims WHERE request_id=? AND claim_id=?)`, executionID, r.ID, status, r.HandlerKey, r.HandlerVersion, r.OperationKey, r.ConnectionID, encodeBlob(r.Input), t, t, r.WorkspaceID, r.Priority, ft(r.ExpiresAt), r.ID, claim),
 		stm(`INSERT INTO execution_events(id,execution_id,event_type,attempt_number,payload,occurred_at) SELECT ?,?,'execution.requested',0,?,? WHERE EXISTS(SELECT 1 FROM submission_claims WHERE request_id=? AND claim_id=?)`, `event_`+executionID+`:requested`, executionID, encodeBlob(reqPayload), t, r.ID, claim)}
+	if inline != nil {
+		ss = append(ss,
+			stm(`INSERT INTO leases(lease_id,execution_id,attempt_number,worker_id,fencing_token,expires_at,created_at,updated_at,status) SELECT ?,?,1,?,1,?,?,?,'active' WHERE EXISTS(SELECT 1 FROM submission_claims WHERE request_id=? AND claim_id=?)`, inline.ID, executionID, inline.WorkerID, ft(inline.ExpiresAt), t, t, r.ID, claim),
+			stm(`INSERT INTO execution_events(id,execution_id,event_type,attempt_number,payload,occurred_at) SELECT ?,?,'execution.started',1,'{}',? WHERE EXISTS(SELECT 1 FROM submission_claims WHERE request_id=? AND claim_id=?)`, "event_"+executionID+":started:1", executionID, t, r.ID, claim))
+	}
 	if _, e = s.db.Mutate(ctx, "create execution "+r.ID+" "+claim, ss...); e != nil {
 		return false, e
 	}
@@ -195,6 +223,9 @@ func (s *Store) complete(ctx context.Context, id, status string, out []byte, cla
 	ss := []persistence.Statement{stm(q, args...), stm(`INSERT OR IGNORE INTO attempts(id,execution_id,attempt_number,status,error_class,error_message,started_at,finished_at) SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM terminal_claims WHERE execution_id=? AND claim_id=? AND status=? AND payload=?)`, fmt.Sprintf("%s:%d", id, a), id, a, attemptStatus, class, msg, t, t, id, claim, status, encodedPayload), stm(`UPDATE executions SET status=?,output=?,error_class=?,error_message=?,error_retryable=?,updated_at=? WHERE id=? AND status='running' AND EXISTS(SELECT 1 FROM terminal_claims WHERE execution_id=? AND claim_id=? AND status=? AND payload=?)`, status, encodeBlob(out), class, msg, boolNum(retry), t, id, id, claim, status, encodedPayload), stm(`UPDATE execution_requests SET delegation_token=x'' WHERE id=(SELECT execution_request_id FROM executions WHERE id=?) AND EXISTS(SELECT 1 FROM terminal_claims WHERE execution_id=? AND claim_id=? AND status=? AND payload=?)`, id, id, claim, status, encodedPayload), stm(`INSERT OR IGNORE INTO callbacks(id,execution_id,status,payload,created_at) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM terminal_claims WHERE execution_id=? AND claim_id=? AND status=? AND payload=?)`, `cb_`+id, id, status, encodedPayload, t, id, claim, status, encodedPayload), stm(`INSERT OR IGNORE INTO execution_events(id,execution_id,event_type,attempt_number,payload,occurred_at) SELECT ?,?,'execution.'||?,?,?,? WHERE EXISTS(SELECT 1 FROM terminal_claims WHERE execution_id=? AND claim_id=? AND status=? AND payload=?)`, `event_`+id+`:terminal`, id, status, a, encodedPayload, t, id, claim, status, encodedPayload)}
 	if expired {
 		ss = append(ss, stm(`UPDATE leases SET status='expired',updated_at=? WHERE lease_id=? AND fencing_token=? AND status='active' AND expires_at<=?`, t, lease, token, t))
+	} else if lease != "" {
+		// A lost response must leave either a terminal execution or a recoverable lease.
+		ss = append(ss, stm(`UPDATE leases SET status='released',updated_at=? WHERE lease_id=? AND execution_id=? AND fencing_token=? AND status='active' AND EXISTS(SELECT 1 FROM terminal_claims WHERE execution_id=? AND claim_id=?)`, t, lease, id, token, id, claim))
 	}
 	if s.callbackTarget != "" {
 		ss = append(ss, stm(`INSERT INTO callback_deliveries(callback_id,execution_id,target_url,payload,status,claim_id,attempt_count,next_attempt_at,last_error,created_at,updated_at) SELECT ?,?,?,?,'pending','',0,?,'',?,? WHERE EXISTS(SELECT 1 FROM terminal_claims WHERE execution_id=? AND claim_id=? AND status=? AND payload=?) ON CONFLICT(callback_id) DO UPDATE SET target_url=excluded.target_url`, `cb_`+id, id, s.callbackTarget, payload, t, t, t, id, claim, status, encodedPayload))

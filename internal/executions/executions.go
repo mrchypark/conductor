@@ -15,6 +15,7 @@ import (
 
 	"github.com/mrchypark/conductor/internal/handlers"
 	"github.com/mrchypark/conductor/internal/storage"
+	"github.com/mrchypark/rhiza"
 )
 
 type Actor struct {
@@ -353,6 +354,9 @@ func (s *Service) Submit(ctx context.Context, request ExecutionRequest) (Executi
 	}
 	created, err := s.store.CreateExecution(ctx, toRecord(request), id)
 	if err != nil {
+		if errors.Is(err, rhiza.ErrCommitUnknown) {
+			return Execution{}, err
+		}
 		if conflictErr := s.checkIdempotencyKey(ctx, request); conflictErr != nil {
 			return Execution{}, conflictErr
 		}
@@ -470,9 +474,6 @@ func (s *Service) RunWorker(ctx context.Context, workerID string, poll, leaseTTL
 		}
 		request := fromRecord(req)
 		execErr := s.executeClaim(ctx, request, lease, leaseTTL)
-		releaseCtx, cancelRelease := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = s.store.ReleaseLease(releaseCtx, lease.ID, lease.FencingToken)
-		cancelRelease()
 		if execErr != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -593,9 +594,6 @@ func (s *Service) executeClaim(ctx context.Context, request ExecutionRequest, le
 		}
 		failure := classify(execErr)
 		if failure.Retryable && attempt < maxAttempts {
-			if err := s.store.RecordAttempt(ctx, lease.ExecutionID, attempt, failure.Class, failure.Message); err != nil {
-				return err
-			}
 			delay := request.Retry.Backoff
 			if delay <= 0 {
 				delay = time.Second
@@ -605,10 +603,7 @@ func (s *Service) executeClaim(ctx context.Context, request ExecutionRequest, le
 					delay *= 2
 				}
 			}
-			if err := s.store.ScheduleRetry(ctx, lease.ExecutionID, attempt, time.Now().UTC().Add(delay)); err != nil {
-				return err
-			}
-			return nil
+			return s.store.RetryExecutionWithLease(ctx, lease.ID, lease.FencingToken, lease.ExecutionID, attempt, failure.Class, failure.Message, time.Now().UTC().Add(delay))
 		}
 		_, err = s.finishLease(ctx, lease, lease.ExecutionID, nil, failure, attempt)
 		return err
@@ -640,22 +635,6 @@ func (s *Service) SubmitAndExecute(ctx context.Context, request ExecutionRequest
 	if !request.ExpiresAt.IsZero() && !time.Now().UTC().Before(request.ExpiresAt) {
 		return Execution{}, &handlers.Error{Class: "auth_expired", Message: "credential or execution expires_at has already passed"}
 	}
-	// Sync executions keep the delegation token in memory only and never persist it to Rhiza.
-	rec := toRecord(request)
-	rec.DelegationToken = nil
-	created, err := s.store.CreateExecution(ctx, rec, executionID)
-	if err != nil {
-		if conflictErr := s.checkIdempotencyKey(ctx, request); conflictErr != nil {
-			return Execution{}, conflictErr
-		}
-		return Execution{}, err
-	}
-	if !created {
-		if err := s.checkIdempotency(ctx, request); err != nil {
-			return Execution{}, err
-		}
-		return s.waitForTerminal(ctx, executionID)
-	}
 	handler, resolveErr := s.registry.ResolveScoped(request.WorkspaceID, request.HandlerKey, request.HandlerVersion)
 	leaseTTL := request.Timeout
 	if leaseTTL <= 0 && resolveErr == nil && handler.Manifest().DefaultTimeout > 0 {
@@ -675,17 +654,24 @@ func (s *Service) SubmitAndExecute(ctx context.Context, request ExecutionRequest
 	} else {
 		leaseTTL += time.Minute
 	}
-	lease, err := s.store.AcquireLease(ctx, executionID, "inline:"+executionID, leaseTTL, 1)
+	created, lease, err := s.store.CreateInlineExecution(ctx, toRecord(request), executionID, leaseTTL)
 	if err != nil {
+		if errors.Is(err, rhiza.ErrCommitUnknown) {
+			return Execution{}, err
+		}
+		if conflictErr := s.checkIdempotencyKey(ctx, request); conflictErr != nil {
+			return Execution{}, conflictErr
+		}
 		return Execution{}, err
+	}
+	if !created {
+		if err := s.checkIdempotency(ctx, request); err != nil {
+			return Execution{}, err
+		}
+		return s.waitForTerminal(ctx, executionID)
 	}
 	stopHB := s.startLeaseHeartbeat(ctx, lease, leaseTTL)
 	defer stopHB()
-	defer func() {
-		releaseCtx, cancelRelease := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = s.store.ReleaseLease(releaseCtx, lease.ID, lease.FencingToken)
-		cancelRelease()
-	}()
 
 	if resolveErr != nil {
 		return s.finishLease(ctx, lease, executionID, nil, &handlers.Error{Class: "handler_not_found", Message: resolveErr.Error()}, 1)

@@ -1,0 +1,15 @@
+apiVersion: rhiza.mrchypark.dev/v1alpha2
+kind: RhizaCluster
+metadata: {name: source}
+spec:
+  logicalID: source
+  genesisIntent: Create
+  replicas: 3
+  automaticRecovery: "OFF"
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef: {name: runtime, key: runtime.json}
+  workload:
+    podTemplate:
+      spec:
+        containers:
+          - {name: sql, image: "RHIZA_IMAGE"}

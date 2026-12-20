@@ -162,6 +162,7 @@ func (s *Store) RetryExecutionWithLease(ctx context.Context, lease string, token
 		stm(`INSERT INTO retry_timers(id,execution_id,attempt_number,run_at,status) SELECT ?,?,?,?,'scheduled' WHERE `+guard+` ON CONFLICT(execution_id,attempt_number) DO UPDATE SET run_at=excluded.run_at,status='scheduled'`, fmt.Sprintf("retry_%s_%d", id, a), id, a, ft(run), id, lease, id, token, a, t),
 		stm(`UPDATE executions SET status='retry_wait',updated_at=? WHERE id=? AND status='running' AND EXISTS(SELECT 1 FROM leases WHERE lease_id=? AND execution_id=? AND fencing_token=? AND attempt_number=? AND status='active' AND expires_at>?)`, t, id, lease, id, token, a, t),
 		stm(`INSERT OR IGNORE INTO execution_events(id,execution_id,event_type,attempt_number,payload,occurred_at) SELECT ?,?,'execution.retrying',?,'{}',? WHERE EXISTS(SELECT 1 FROM executions WHERE id=? AND status='retry_wait')`, fmt.Sprintf("event_%s:retry:%d", id, a), id, a, t, id),
+		stm(`UPDATE leases SET status='released',updated_at=? WHERE lease_id=? AND execution_id=? AND fencing_token=? AND attempt_number=? AND status='active' AND EXISTS(SELECT 1 FROM executions WHERE id=? AND status='retry_wait')`, t, lease, id, token, a, id),
 	)
 	if e != nil {
 		return e
@@ -185,7 +186,7 @@ func (s *Store) RecoverExpiredExecutions(ctx context.Context, n time.Time) error
 	return s.ExpireQueuedExecutions(ctx, n)
 }
 
-// RecoverExpiredInlineLeases recovers only synchronous credential invocations.
+// RecoverExpiredInlineLeases never requeues synchronous work on polling workers.
 func (s *Store) RecoverExpiredInlineLeases(ctx context.Context, n time.Time) error {
 	return s.recoverExpiredLeases(ctx, n, true)
 }
@@ -210,9 +211,10 @@ func (s *Store) recoverExpiredLeases(ctx context.Context, n time.Time, inlineOnl
 			firstErr = err
 		}
 	}
-	query := `SELECT e.id,l.lease_id,l.fencing_token,l.attempt_number,CASE WHEN e.handler_key='connector.credentials.invoke' AND e.handler_version IN('2','3') THEN 1 ELSE r.max_attempts END FROM executions e JOIN leases l ON l.execution_id=e.id JOIN execution_requests r ON r.id=e.execution_request_id WHERE e.status='running' AND l.status='active' AND l.expires_at<=?`
+	const inline = `(l.worker_id='inline:'||e.id OR (e.handler_key='connector.credentials.invoke' AND e.handler_version IN('2','3')))`
+	query := `SELECT e.id,l.lease_id,l.fencing_token,l.attempt_number,CASE WHEN ` + inline + ` THEN 1 ELSE r.max_attempts END FROM executions e JOIN leases l ON l.execution_id=e.id JOIN execution_requests r ON r.id=e.execution_request_id WHERE e.status='running' AND l.status='active' AND l.expires_at<=?`
 	if inlineOnly {
-		query += ` AND e.handler_key='connector.credentials.invoke' AND e.handler_version IN('2','3')`
+		query += ` AND ` + inline
 	}
 	rows, e := s.db.Query(ctx, query, ft(n))
 	if e != nil {
