@@ -1,0 +1,67 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: operator}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: operator}
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    resourceNames: [rhiza-managed-host]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, create]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [conductor]
+    verbs: [get, update]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters]
+    verbs: [create]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, create]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters]
+    verbs: [get, list, watch, create]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters/status]
+    verbs: [get, update, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [serviceaccounts, secrets]
+    resourceNames: [rhiza-managed-host, runtime]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, create, update, patch]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    verbs: [update]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: operator}
+subjects:
+  - {kind: ServiceAccount, name: operator, namespace: NS_ID}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: operator}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: operator}
+spec:
+  serviceAccountName: operator
+  containers:
+    - name: operator
+      image: RHIZA_IMAGE
+      args: ["-namespace=NS_ID", "-watch-namespaces=NS_ID", "-poll-interval=2s"]

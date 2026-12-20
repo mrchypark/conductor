@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Service
+metadata: {name: rhiza-sql}
+spec:
+  ports: [{port: 8080}]
+  selector:
+    rhiza.mrchypark.dev/cluster-uid: SOURCE_UID
+    rhiza.mrchypark.dev/generation: "0"

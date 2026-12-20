@@ -716,3 +716,65 @@ func TestRhizaConfigLoadsHAAndS3Environment(t *testing.T) {
 		t.Fatal("Rhiza peer identity configuration mismatch")
 	}
 }
+
+func TestManagedIdentityNeverFallsBack(t *testing.T) {
+	for _, key := range []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "")
+			t.Setenv("POD_UID", "")
+			t.Setenv("CONDUCTOR_RHIZA_MEMBERS", "not JSON")
+			store, err := openStore(t.Context(), t.TempDir())
+			if store != nil {
+				store.Close()
+				t.Fatal("opened local database")
+			}
+			if err == nil || !strings.Contains(err.Error(), "managed execution identity") {
+				t.Fatalf("managed startup: %v", err)
+			}
+		})
+	}
+}
+
+func TestServerProbes(t *testing.T) {
+	s := &server{requireWorkspaceHeader: true}
+	check := func(path string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != want {
+			t.Fatalf("%s: got %d, want %d", path, w.Code, want)
+		}
+	}
+	check("/healthz", 200)
+	check("/readyz", 503)
+	store, err := storage.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	s.store = store
+	check("/readyz", 200)
+}
+
+func TestRemoteSQLDoesNotFallBack(t *testing.T) {
+	t.Setenv("CONDUCTOR_RHIZA_SQL_URL", "")
+	t.Setenv("CONDUCTOR_RHIZA_SQL_TOKEN", "private-canary")
+	t.Setenv("CONDUCTOR_RHIZA_SQL_TEST_LOOPBACK_HTTP", "false")
+	store, err := openStore(t.Context(), t.TempDir())
+	if store != nil || err == nil || strings.Contains(err.Error(), "private-canary") {
+		t.Fatalf("invalid remote config: %v", err)
+	}
+	t.Setenv("RHIZA_CLUSTER_UID", "managed")
+	_, err = openStore(t.Context(), t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("ambiguous config: %v", err)
+	}
+}
+
+func TestExecutionCommitUnknownIsNotRetryable(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeExecutionError(w, fmt.Errorf("sensitive detail: %w", rhiza.ErrCommitUnknown))
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"class":"commit_unknown"`) || !strings.Contains(w.Body.String(), `"retryable":false`) || strings.Contains(w.Body.String(), "sensitive detail") {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+}

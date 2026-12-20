@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -131,5 +133,82 @@ func TestLeaseExpiryRecoversQueuedExecution(t *testing.T) {
 	}
 	if execution.Status != "queued" {
 		t.Fatalf("status=%s", execution.Status)
+	}
+}
+
+func TestExistingSchemaWithoutIdentityDoesNotBootstrap(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err = s.db.Mutate(ctx, "remove identity for test", st("DELETE FROM schema_metadata WHERE id=1")); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.migrate(ctx); err == nil || !strings.Contains(err.Error(), "missing or ambiguous") {
+		t.Fatalf("migration error: %v", err)
+	}
+	rows, err := s.db.Query(ctx, "SELECT identity FROM schema_metadata WHERE id=1")
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("unexpected bootstrap: %v %v", rows, err)
+	}
+}
+
+func TestSyncStartupManifests(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ms := []StartupManifest{{Key: "shared", Version: "1", Value: "handler"}, {Key: "shared", Value: "provider"}}
+	for i := range 35 {
+		ms = append(ms, StartupManifest{Key: fmt.Sprintf("test-%d", i), Value: i})
+	}
+	for range 2 {
+		if err := s.SyncManifests(ctx, ms); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ms[1].Value = "changed"
+	if err := s.SyncManifests(ctx, ms); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.db.Query(ctx, "SELECT manifest_json FROM connector_manifests WHERE provider_key='shared'")
+	if err != nil || len(rows) != 1 || string(blob(rows[0][0])) != `"changed"` {
+		t.Fatalf("connector: %v %v", rows, err)
+	}
+	rows, err = s.db.Query(ctx, "SELECT manifest_json FROM handler_manifests WHERE handler_key='shared'")
+	if err != nil || len(rows) != 1 || string(blob(rows[0][0])) != `"handler"` {
+		t.Fatalf("handler: %v %v", rows, err)
+	}
+}
+
+func TestInlineSubmissionClaimsLeaseAtomically(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	req := ExecutionRequestRecord{ID: "sync", HandlerKey: "payload.echo", HandlerVersion: "1", Input: []byte("{}"), DelegationToken: []byte("in-memory-only")}
+	created, lease, err := s.CreateInlineExecution(ctx, req, "exec_sync", time.Minute)
+	if err != nil || !created || lease.FencingToken != 1 || lease.ID == "" {
+		t.Fatalf("inline lease: %+v created=%v err=%v", lease, created, err)
+	}
+	if _, _, err := s.ClaimNext(ctx, "worker", time.Minute); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("worker observed sync execution: %v", err)
+	}
+	if created, other, err := s.CreateInlineExecution(ctx, req, "exec_sync", time.Minute); err != nil || created || other.ID != "" {
+		t.Fatalf("duplicate: %+v created=%v err=%v", other, created, err)
+	}
+	active, err := s.ActiveLease(ctx, "exec_sync")
+	if err != nil || active.ID != lease.ID {
+		t.Fatalf("active lease: %+v err=%v", active, err)
+	}
+	saved, err := s.GetExecutionRequest(ctx, req.ID)
+	if err != nil || len(saved.DelegationToken) != 0 {
+		t.Fatalf("unexpected persisted token or read error: %v", err)
 	}
 }

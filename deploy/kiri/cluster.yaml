@@ -1,0 +1,29 @@
+apiVersion: rhiza.mrchypark.dev/v1alpha2
+kind: RhizaCluster
+metadata:
+  name: conductor
+spec:
+  logicalID: NS_ID
+  replicas: 3
+  automaticRecovery: "OFF"
+  genesisIntent: Create
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  deletionPolicy: Delete
+  runtimeProfileRef: {name: runtime, key: runtime.json}
+  workload:
+    podTemplate:
+      spec:
+        containers:
+          - name: conductor
+            image: IMAGE_REF
+            env:
+              - name: CONDUCTOR_WORKER_ID
+                valueFrom:
+                  fieldRef: {fieldPath: metadata.name}
+            ports:
+              - {name: http, containerPort: 8080, protocol: TCP}
+              - {name: peer-quic, containerPort: 9001, protocol: UDP}
+            readinessProbe:
+              httpGet: {path: /readyz, port: 8080}
+              periodSeconds: 3
+              timeoutSeconds: 2

@@ -1,0 +1,26 @@
+{
+  "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
+  "EvidenceFormat": "rhiza-managed-request-append-only/v1",
+  "PeerPort": 9001,
+  "InitImage": "ghcr.io/mrchypark/rhiza-operator@sha256:de6a25bfe9bb4778d0dfbf67ba2d319dab3fa681564386d5b10b90edd150a06a",
+  "ProfileSecretName": "runtime",
+  "WriterImage": "IMAGE_REF",
+  "Service": "conductor",
+  "Policy": {
+    "failureGraceSeconds": 60,
+    "cooldownSeconds": 600,
+    "maxRecoveriesPerDay": 1
+  },
+  "Storage": {
+    "enable_reconfiguration": true,
+    "objstore_provider": "s3",
+    "objstore_endpoint": "floci:4566",
+    "objstore_bucket": "conductor",
+    "objstore_region": "us-east-1",
+    "objstore_access_key": "test",
+    "objstore_secret_key": "test",
+    "objstore_insecure": true,
+    "objstore_durability": "before-ack",
+    "objstore_prefix": "isolated"
+  }
+}

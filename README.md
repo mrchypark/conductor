@@ -179,6 +179,13 @@ document for the runtime constraints.
 
 ## Persistence, HA, and migration
 
+For operator-managed HA, see the [Kiri Embedded GuardOnly profile](deploy/kiri/README.md).
+With Rhiza v0.48.7 the Conductor process hosts managed SQL and answers operator
+challenges on `/recovery/probe` on its application listener. Allow the operator
+to reach this path directly; do not expose it through public ingress. The probe
+uses Rhiza authentication and a fresh nonce, not application credentials or
+`/readyz`. Standalone and remote SQL clients do not serve this probe.
+
 Standalone operation uses embedded Rhiza without an external object store.
 Multi-node HA requires an explicit shared S3-compatible store. Give each process
 its own data directory, `CONDUCTOR_RHIZA_NODE_ID`, `CONDUCTOR_RHIZA_PEER_ADDR`, and

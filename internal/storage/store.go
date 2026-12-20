@@ -29,6 +29,28 @@ type Store struct {
 func LocalConfig(dir string) persistence.Config {
 	return persistence.Config{ClusterID: "conductor-local", NodeID: "n1", DataDir: dir, Members: []rhiza.Member{{ID: "n1"}}}
 }
+
+// OpenManaged owns the operator-provisioned runtime for the store's lifetime.
+func OpenManaged(ctx context.Context) (*Store, error) {
+	db, err := persistence.OpenManaged(ctx)
+	if err != nil {
+		return nil, err
+	}
+	startup, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	return ownStore(startup, db)
+}
+
+func OpenRemote(ctx context.Context, origin, token string, testLoopback bool) (*Store, error) {
+	db, err := persistence.OpenRemote(origin, token, testLoopback)
+	if err != nil {
+		return nil, err
+	}
+	startup, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	return ownStore(startup, db)
+}
+
 func Open(ctx context.Context, source any) (*Store, error) {
 	var cfg persistence.Config
 	switch value := source.(type) {
@@ -43,10 +65,13 @@ func Open(ctx context.Context, source any) (*Store, error) {
 	if e != nil {
 		return nil, e
 	}
+	return ownStore(ctx, db)
+}
+
+func ownStore(ctx context.Context, db *persistence.DB) (*Store, error) {
 	s, e := New(ctx, db)
 	if e != nil {
-		db.Close()
-		return nil, e
+		return nil, errors.Join(e, db.Close())
 	}
 	s.ownsDB = true
 	return s, nil
@@ -73,8 +98,18 @@ func (s *Store) SetCallbackTarget(url string) { s.callbackTarget = url }
 func (s *Store) Persistence() *persistence.DB { return s.db }
 
 func (s *Store) migrate(ctx context.Context) error {
-	rows, err := s.db.Query(ctx, `SELECT identity FROM schema_metadata WHERE id=1`)
-	if err == nil && len(rows) == 1 {
+	rows, err := s.db.StartupQuery(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name='schema_metadata'`)
+	if err != nil {
+		return fmt.Errorf("inspect conductor schema: %w", err)
+	}
+	if len(rows) != 0 {
+		rows, err = s.db.StartupQuery(ctx, `SELECT identity FROM schema_metadata WHERE id=1`)
+		if err != nil {
+			return fmt.Errorf("read conductor schema identity: %w", err)
+		}
+		if len(rows) != 1 || len(rows[0]) != 1 {
+			return errors.New("missing or ambiguous conductor schema identity")
+		}
 		id := str(rows[0][0])
 		if id != schemaIdentity {
 			return fmt.Errorf("unsupported schema identity %q; expected %q", id, schemaIdentity)
@@ -117,8 +152,11 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err = s.db.Mutate(ctx, "initialize conductor schema", ss...); err != nil {
 		return err
 	}
-	rows, err = s.db.Query(ctx, `SELECT identity FROM schema_metadata WHERE id=1`)
-	if err != nil || len(rows) != 1 || str(rows[0][0]) != schemaIdentity {
+	rows, err = s.db.StartupQuery(ctx, `SELECT identity FROM schema_metadata WHERE id=1`)
+	if err != nil {
+		return fmt.Errorf("verify conductor schema identity: %w", err)
+	}
+	if len(rows) != 1 || len(rows[0]) != 1 || str(rows[0][0]) != schemaIdentity {
 		return errors.New("conductor schema initialization was not authoritative")
 	}
 	if err := s.ensureExecutionRequestCredentialSchema(ctx); err != nil {
@@ -142,8 +180,11 @@ func (s *Store) ensureExecutionRequestCredentialSchema(ctx context.Context) erro
 }
 
 func (s *Store) ensureWASMHandlerSchema(ctx context.Context) error {
-	rows, err := s.db.Query(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name='wasm_handlers'`)
-	if err == nil && len(rows) == 1 {
+	rows, err := s.db.StartupQuery(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name='wasm_handlers'`)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 1 {
 		return nil
 	}
 	_, err = s.db.Mutate(ctx, "initialize wasm handler schema", st(`CREATE TABLE IF NOT EXISTS wasm_handlers(workspace_id TEXT NOT NULL DEFAULT '',handler_key TEXT NOT NULL,version TEXT NOT NULL,manifest_json BLOB NOT NULL,artifact_ref TEXT NOT NULL,manifest_digest TEXT NOT NULL,blob_digest TEXT NOT NULL,artifact_size INTEGER NOT NULL,runtime_abi TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(workspace_id,handler_key,version))`))
@@ -151,7 +192,7 @@ func (s *Store) ensureWASMHandlerSchema(ctx context.Context) error {
 }
 
 func (s *Store) hasColumn(ctx context.Context, table, column string) (bool, error) {
-	rows, err := s.db.Query(ctx, `PRAGMA table_info(`+table+`)`)
+	rows, err := s.db.StartupQuery(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return false, err
 	}

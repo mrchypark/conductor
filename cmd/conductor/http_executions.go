@@ -12,6 +12,7 @@ import (
 	"github.com/mrchypark/conductor/internal/executions"
 	"github.com/mrchypark/conductor/internal/handlers"
 	"github.com/mrchypark/conductor/internal/storage"
+	"github.com/mrchypark/rhiza"
 )
 
 type eventBatch struct {
@@ -89,6 +90,10 @@ func (s *server) ingestEvents(w http.ResponseWriter, r *http.Request, workspaceI
 		}
 		execution, err := s.executions.Submit(r.Context(), item.request)
 		if err != nil {
+			if errors.Is(err, rhiza.ErrCommitUnknown) || errors.Is(err, rhiza.ErrNotReady) || errors.Is(err, rhiza.ErrDurabilityUnavailable) {
+				writeExecutionError(w, err)
+				return
+			}
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -318,6 +323,16 @@ func writeCausationHeaders(w http.ResponseWriter, execution executions.Execution
 }
 
 func writeExecutionError(w http.ResponseWriter, err error) {
+	if errors.Is(err, rhiza.ErrCommitUnknown) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{
+			"class": "commit_unknown", "message": "commit outcome unknown; reconcile the original execution before retrying", "retryable": false,
+		}})
+		return
+	}
+	if errors.Is(err, rhiza.ErrNotReady) || errors.Is(err, rhiza.ErrDurabilityUnavailable) {
+		writeError(w, http.StatusServiceUnavailable, "storage unavailable")
+		return
+	}
 	var hErr *handlers.Error
 	if errors.As(err, &hErr) {
 		status := http.StatusBadRequest

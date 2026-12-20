@@ -106,6 +106,7 @@ func loadCustomConnectors(ctx context.Context, store *storage.Store, catalog *am
 	if store == nil || catalog == nil {
 		return nil
 	}
+	catalog.SetCustomLookup(customLookup(store), allowInsecure)
 	records, err := store.ListAllCustomConnectors(ctx)
 	if err != nil {
 		return err
@@ -127,16 +128,50 @@ func main() {
 	dsn := flag.String("db", envOr("CONDUCTOR_DB", "conductor.db"), "Rhiza data directory")
 	flag.Parse()
 
+	if err := run(*addr, *dsn); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func openStore(ctx context.Context, dir string) (*storage.Store, error) {
+	_, name := os.LookupEnv("RHIZA_CLUSTER_NAME")
+	_, uid := os.LookupEnv("RHIZA_CLUSTER_UID")
+	origin, remote := os.LookupEnv("CONDUCTOR_RHIZA_SQL_URL")
+	token, credential := os.LookupEnv("CONDUCTOR_RHIZA_SQL_TOKEN")
+	insecure, configured := os.LookupEnv("CONDUCTOR_RHIZA_SQL_TEST_LOOPBACK_HTTP")
+	if remote || credential || configured {
+		if name || uid {
+			return nil, errors.New("remote Rhiza SQL and managed embedded identity are mutually exclusive")
+		}
+		testLoopback := false
+		if configured {
+			var err error
+			testLoopback, err = strconv.ParseBool(insecure)
+			if err != nil {
+				return nil, errors.New("invalid CONDUCTOR_RHIZA_SQL_TEST_LOOPBACK_HTTP")
+			}
+		}
+		return storage.OpenRemote(ctx, origin, token, testLoopback)
+	}
+	if name || uid {
+		return storage.OpenManaged(ctx)
+	}
+	config, err := rhizaConfig(dir)
+	if err != nil {
+		return nil, err
+	}
+	return storage.Open(ctx, config)
+}
+
+func run(addr, dsn string) (err error) {
 	ctx := context.Background()
-	config, err := rhizaConfig(*dsn)
+	store, err := openStore(ctx, dsn)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	store, err := storage.Open(ctx, config)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer store.Close()
+	defer func() { err = errors.Join(err, store.Close()) }()
+	startup, finishStartup := context.WithTimeout(ctx, 90*time.Second)
+	defer finishStartup()
 
 	registry := handlers.NewRegistry()
 	wasmRuntime := handlers.NewWASMRuntime(ctx)
@@ -162,50 +197,50 @@ func main() {
 		return handlers.Result{Output: append([]byte(nil), request.Input...)}, nil
 	})
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	if err := registry.Register(echo); err != nil {
-		log.Fatal(err)
+		return err
 	}
-	if err := loadStarlarkHandlers(ctx, store, registry); err != nil {
-		log.Fatal(err)
+	if err := loadStarlarkHandlers(startup, store, registry); err != nil {
+		return err
 	}
-	if err := loadWASMHandlers(ctx, store, registry, wasmRuntime, wasmFetch); err != nil {
-		log.Fatal(err)
+	if err := loadWASMHandlers(startup, store, registry, wasmRuntime, wasmFetch); err != nil {
+		return err
 	}
 
 	catalog, err := ampconnectors.LoadCatalog()
 	if err != nil {
-		log.Fatal(fmt.Errorf("load connector catalog: %w", err))
+		return fmt.Errorf("load connector catalog: %w", err)
 	}
 	if base := os.Getenv("BUSINESS_SERVICE_BASE_URL"); base != "" {
 		catalog.SetBusinessClient(&ampconnectors.BusinessClient{BaseURL: base, Token: os.Getenv("BUSINESS_SERVICE_TOKEN")})
 	}
 	allowInsecureCustom := strings.EqualFold(os.Getenv("CONDUCTOR_ALLOW_INSECURE_CUSTOM_CONNECTORS"), "true")
-	if err := loadCustomConnectors(ctx, store, catalog, allowInsecureCustom); err != nil {
-		log.Fatal(err)
+	if err := loadCustomConnectors(startup, store, catalog, allowInsecureCustom); err != nil {
+		return err
 	}
 
 	connectorHandler, err := catalog.NewInvokeHandlerScoped("2", nil, nil)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	if err := registry.Register(connectorHandler); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	service, err := executions.NewService(store, registry)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	service.SetCallbackTarget(os.Getenv("CONDUCTOR_CALLBACK_URL"))
 	if raw, enabled := os.LookupEnv("CONDUCTOR_DELEGATED_CHECK"); enabled {
 		var cfg executions.DelegatedCheckConfig
 		if json.Unmarshal([]byte(raw), &cfg) != nil {
-			log.Fatal("delegated check requires a JSON binding")
+			return errors.New("delegated check requires a JSON binding")
 		}
 		if err := service.EnableDelegatedCheck(cfg, os.Getenv("CONDUCTOR_DELEGATED_CLIENT_SECRET"), os.Getenv("CONDUCTOR_DELEGATED_APP_KEY")); err != nil {
-			log.Fatal(err)
+			return err
 		}
 	}
 
@@ -221,7 +256,7 @@ func main() {
 			AllowInsecureHTTP: strings.EqualFold(os.Getenv("CONDUCTOR_ALLOW_INSECURE_CONNECTOR_HTTP"), "true"),
 		})
 		if err != nil {
-			log.Fatal(fmt.Errorf("configure goauthy client: %w", err))
+			return fmt.Errorf("configure goauthy client: %w", err)
 		}
 		service.SetTokenExchanger(goauthyClient)
 	}
@@ -232,10 +267,26 @@ func main() {
 		}
 	})
 
+	var manifests []storage.StartupManifest
+	for _, manifest := range registry.Manifests() {
+		manifests = append(manifests, storage.StartupManifest{Key: manifest.Key, Version: manifest.Version, Value: manifest})
+	}
+	for _, provider := range catalog.Names() {
+		if info, err := catalog.Info(provider); err == nil {
+			manifests = append(manifests, storage.StartupManifest{Key: provider, Value: info})
+		}
+	}
+	if err := store.SyncManifests(startup, manifests); err != nil {
+		return fmt.Errorf("sync startup manifests: %w", err)
+	}
+	finishStartup()
+
 	callbackDelivery := &callbacks.Delivery{Store: store, Token: os.Getenv("CONDUCTOR_CALLBACK_TOKEN")}
 	workerCtx, stopWorker := context.WithCancel(ctx)
-	defer stopWorker()
+	callbackDone := make(chan struct{})
+	defer func() { stopWorker(); <-callbackDone }()
 	go func() {
+		defer close(callbackDone)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -250,29 +301,17 @@ func main() {
 		}
 	}()
 
-	for _, manifest := range registry.Manifests() {
-		if err := store.SaveHandlerManifest(ctx, "", manifest.Key, manifest.Version, manifest); err != nil {
-			log.Fatal(err)
-		}
-	}
-	for _, provider := range catalog.Names() {
-		if info, err := catalog.Info(provider); err == nil {
-			if err := store.SaveConnectorManifest(ctx, provider, info); err != nil {
-				log.Fatal(err)
-			}
-		}
-	}
-
-	startExecutionProcessing(workerCtx, service, store, os.Getenv("CONDUCTOR_WORKER_ID"), 250*time.Millisecond)
-	log.Printf("conductor listening on %s with %d connector providers", *addr, len(catalog.Names()))
+	done := startExecutionProcessing(workerCtx, service, store, os.Getenv("CONDUCTOR_WORKER_ID"), 250*time.Millisecond)
+	defer func() { stopWorker(); <-done }()
+	log.Printf("conductor listening on %s with %d connector providers", addr, len(catalog.Names()))
 	srv := newServer(service, registry, catalog)
 	srv.store = store
 	srv.wasmRuntime = wasmRuntime
 	srv.wasmFetch = wasmFetch
 	srv.wasmPush = wasmPush
 	httpServer := &http.Server{
-		Addr:              *addr,
-		Handler:           srv,
+		Addr:              addr,
+		Handler:           store.Persistence().WithGuardProbe(srv),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      2 * time.Minute,
@@ -290,7 +329,7 @@ func main() {
 	select {
 	case err := <-serverErr:
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 	case <-signalCtx.Done():
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 15*time.Second)
@@ -299,6 +338,7 @@ func main() {
 		}
 		cancelShutdown()
 	}
+	return nil
 }
 
 func startExecutionProcessing(ctx context.Context, service *executions.Service, store *storage.Store, workerID string, interval time.Duration) <-chan struct{} {
@@ -320,6 +360,11 @@ func startExecutionProcessing(ctx context.Context, service *executions.Service, 
 		for {
 			if err := store.RecoverExpiredExecutions(ctx, time.Now().UTC()); err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("execution expiry sweep: %v", err)
+			}
+			if workerID == "" {
+				if err := store.RecoverExpiredInlineLeases(ctx, time.Now().UTC()); err != nil && !errors.Is(err, context.Canceled) {
+					log.Printf("inline lease expiry sweep: %v", err)
+				}
 			}
 			select {
 			case <-ctx.Done():

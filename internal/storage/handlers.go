@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
+	"github.com/mrchypark/conductor/internal/persistence"
 )
 
 type StarlarkHandlerRecord struct {
@@ -22,28 +24,59 @@ type WASMHandlerRecord struct {
 	RuntimeABI                              string
 }
 
-func (s *Store) SaveHandlerManifest(ctx context.Context, workspaceID, key, version string, manifest any) error {
-	if key == "" || version == "" {
-		return errors.New("handler key and version are required")
-	}
-	b, e := json.Marshal(manifest)
-	if e != nil {
-		return e
-	}
-	_, e = s.db.Mutate(ctx, "save handler manifest", stm(`INSERT INTO handler_manifests(workspace_id,handler_key,version,manifest_json,created_at) VALUES(?,?,?,?,?) ON CONFLICT(workspace_id,handler_key,version) DO UPDATE SET manifest_json=excluded.manifest_json`, workspaceID, key, version, b, now()))
-	return e
+// StartupManifest identifies a global handler by key/version or a connector
+// by provider key alone.
+type StartupManifest struct {
+	Key, Version string
+	Value        any
 }
 
-func (s *Store) SaveConnectorManifest(ctx context.Context, key string, manifest any) error {
-	if key == "" {
-		return errors.New("provider key is required")
+// SyncManifests skips unchanged rows and bounds each replicated SQL batch.
+func (s *Store) SyncManifests(ctx context.Context, manifests []StartupManifest) error {
+	rows, err := s.db.StartupQuery(ctx, `SELECT handler_key,version,manifest_json FROM handler_manifests WHERE workspace_id='' UNION ALL SELECT provider_key,'',manifest_json FROM connector_manifests`)
+	if err != nil {
+		return err
 	}
-	b, e := json.Marshal(manifest)
-	if e != nil {
-		return e
+	current := make(map[[2]string][]byte, len(rows))
+	for _, row := range rows {
+		current[[2]string{str(row[0]), str(row[1])}] = blob(row[2])
 	}
-	_, e = s.db.Mutate(ctx, "save connector manifest", stm(`INSERT INTO connector_manifests(provider_key,manifest_json,created_at) VALUES(?,?,?) ON CONFLICT(provider_key) DO UPDATE SET manifest_json=excluded.manifest_json`, key, b, now()))
-	return e
+	var batch []persistence.Statement
+	size := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		_, err := s.db.Mutate(ctx, "sync startup manifests", batch...)
+		batch = nil
+		size = 0
+		return err
+	}
+	created := now()
+	for _, m := range manifests {
+		if m.Key == "" {
+			return errors.New("manifest key is required")
+		}
+		b, err := json.Marshal(m.Value)
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(b, current[[2]string{m.Key, m.Version}]) {
+			continue
+		}
+		if len(batch) >= 32 || size+len(b) > 256<<10 {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		if m.Version == "" {
+			batch = append(batch, stm(`INSERT INTO connector_manifests(provider_key,manifest_json,created_at) VALUES(?,?,?) ON CONFLICT(provider_key) DO UPDATE SET manifest_json=excluded.manifest_json`, m.Key, b, created))
+		} else {
+			batch = append(batch, stm(`INSERT INTO handler_manifests(workspace_id,handler_key,version,manifest_json,created_at) VALUES('',?,?,?,?) ON CONFLICT(workspace_id,handler_key,version) DO UPDATE SET manifest_json=excluded.manifest_json`, m.Key, m.Version, b, created))
+		}
+		size += len(b)
+	}
+	return flush()
 }
 
 func (s *Store) SaveStarlarkHandler(ctx context.Context, r StarlarkHandlerRecord) (bool, error) {
@@ -96,7 +129,7 @@ func (s *Store) DeleteStarlarkHandler(ctx context.Context, workspaceID, key, ver
 }
 
 func (s *Store) ListStarlarkHandlers(ctx context.Context) ([]StarlarkHandlerRecord, error) {
-	rows, e := s.db.Query(ctx, `SELECT workspace_id,handler_key,version,manifest_json,source,max_steps,source_hash FROM starlark_handlers ORDER BY workspace_id,handler_key,version`)
+	rows, e := s.db.StartupQuery(ctx, `SELECT workspace_id,handler_key,version,manifest_json,source,max_steps,source_hash FROM starlark_handlers ORDER BY workspace_id,handler_key,version`)
 	if e != nil {
 		return nil, e
 	}
@@ -161,7 +194,7 @@ func (s *Store) DeleteWASMHandler(ctx context.Context, workspaceID, key, version
 }
 
 func (s *Store) ListWASMHandlers(ctx context.Context) ([]WASMHandlerRecord, error) {
-	rows, err := s.db.Query(ctx, `SELECT workspace_id,handler_key,version,manifest_json,artifact_ref,manifest_digest,blob_digest,artifact_size,runtime_abi FROM wasm_handlers ORDER BY workspace_id,handler_key,version`)
+	rows, err := s.db.StartupQuery(ctx, `SELECT workspace_id,handler_key,version,manifest_json,artifact_ref,manifest_digest,blob_digest,artifact_size,runtime_abi FROM wasm_handlers ORDER BY workspace_id,handler_key,version`)
 	if err != nil {
 		return nil, err
 	}
