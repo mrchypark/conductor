@@ -3,18 +3,25 @@ FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 COPY cmd/ cmd/
 COPY internal/ internal/
 # Rhiza v0.49.1 is pure Go; no CGO or native runtime libraries are needed.
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -o /conductor ./cmd/conductor
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build \
+    -trimpath -buildvcs=false -ldflags="-s -w" \
+    -o /out/conductor ./cmd/conductor && \
+    mkdir -p /out/data && chown 65532:65532 /out/data
 
-FROM alpine:3.22
-RUN apk add --no-cache ca-certificates
-COPY --from=build /conductor /usr/local/bin/conductor
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=build --chown=65532:65532 /out/data /data
+COPY --from=build --chmod=0555 /out/conductor /conductor
 COPY LICENSE /usr/share/licenses/conductor/LICENSE
+USER 65532:65532
 ENV CONDUCTOR_DB=/data/conductor.db
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 8080
-ENTRYPOINT ["conductor"]
+ENTRYPOINT ["/conductor"]
