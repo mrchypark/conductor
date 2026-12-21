@@ -6,7 +6,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ cmd/
 COPY internal/ internal/
-# Rhiza v0.48.7 is pure Go; no CGO or native runtime libraries are needed.
+# Rhiza v0.49.1 is pure Go; no CGO or native runtime libraries are needed.
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -o /conductor ./cmd/conductor
 
 FROM alpine:3.22

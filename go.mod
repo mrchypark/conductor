@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/amp-labs/connectors v0.0.0-20261219015244-74bf22d2a4d2
 	github.com/mrchypark/gowid-go-sdk v0.1.0
-	github.com/mrchypark/rhiza v0.48.7
+	github.com/mrchypark/rhiza v0.49.1
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/tetratelabs/wazero v1.12.0
@@ -24,7 +24,7 @@ require (
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	cloud.google.com/go/iam v1.16.0 // indirect
 	cloud.google.com/go/monitoring v1.33.0 // indirect
-	cloud.google.com/go/storage v1.71.1 // indirect
+	cloud.google.com/go/storage v1.72.0 // indirect
 	facette.io/natsort v0.0.0-20181210072756-2cd4dd1e2dcb // indirect
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.1 // indirect
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0 // indirect
@@ -102,7 +102,7 @@ require (
 	github.com/minio/md5-simd v1.1.2 // indirect
 	github.com/minio/minio-go/v7 v7.4.1 // indirect
 	github.com/mitchellh/hashstructure v1.1.0 // indirect
-	github.com/mrchypark/latticedb-go v0.17.0 // indirect
+	github.com/mrchypark/latticedb-go v0.17.2 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f // indirect
 	github.com/ncruces/go-sqlite3 v0.39.0 // indirect
@@ -120,12 +120,12 @@ require (
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.74.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
-	github.com/quic-go/quic-go v0.66.0 // indirect
+	github.com/quic-go/quic-go v0.67.0 // indirect
 	github.com/rs/xid v1.6.0 // indirect
 	github.com/spiffe/go-spiffe/v2 v2.11.0 // indirect
 	github.com/spyzhov/ajson v0.9.6 // indirect
 	github.com/stretchr/testify v1.12.1 // indirect
-	github.com/thanos-io/objstore v0.0.0-20261120121752-6b4540136f59 // indirect
+	github.com/thanos-io/objstore v0.0.0-20261217161244-1bfee7d095b3 // indirect
 	github.com/tinylib/msgp v1.6.5 // indirect
 	github.com/zeebo/xxh3 v1.2.1 // indirect
 	go.etcd.io/bbolt v1.5.1 // indirect

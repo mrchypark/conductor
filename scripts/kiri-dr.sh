@@ -131,10 +131,8 @@ immutable_secret() {
         jq '.immutable=true' | kc create -f -
 }
 immutable_secret sql-client "token=$tmp/token"
-sql_uid=$(kc get secret sql-client -o jsonpath='{.metadata.uid}')
-sql_hash=$(shasum -a 256 "$tmp/token")
 jq -e --rawfile token "$tmp/token" --arg image "$rhiza" \
-    'select($token|length==64) |
+    'select($token|startswith("kiri-dr-test-") and length==77) |
      .Storage.admin_token=$token | .InitImage=$image | .WriterImage=$image |
      select(.WriterImage != "RHIZA_IMAGE" and .InitImage != "RHIZA_IMAGE")' \
     "$dir/runtime.json" >"$tmp/runtime.json"

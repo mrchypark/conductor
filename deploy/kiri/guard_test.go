@@ -16,7 +16,7 @@ func TestReferenceHostGuard(t *testing.T) { checkGuard(t, "dr/", "source.yaml", 
 
 func checkGuard(t *testing.T, dir, clusterFile string, embedded bool) {
 	writer := "example.invalid/conductor@sha256:" + strings.Repeat("a", 64)
-	initImage := "ghcr.io/mrchypark/rhiza-operator@sha256:de6a25bfe9bb4778d0dfbf67ba2d319dab3fa681564386d5b10b90edd150a06a"
+	initImage := "ghcr.io/mrchypark/rhiza-operator@sha256:22d67207b08f823ea8af599318515c547615377d8687cbb5cdfdd555dfd5be1f"
 	if !embedded {
 		writer = initImage
 	}
@@ -40,7 +40,7 @@ func checkGuard(t *testing.T, dir, clusterFile string, embedded bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !profile.HasGuardProfile() || profile.GuardVersion() != operator.GuardOnlyVersion || profile.WriterImage != writer || profile.InitImage != initImage {
+	if !profile.HasGuardProfile() || profile.GuardVersion() != operator.BeforeAckVersion || profile.WriterImage != writer || profile.InitImage != initImage {
 		t.Fatal("invalid guard profile")
 	}
 	expectedService := "conductor"
@@ -77,7 +77,7 @@ func checkGuard(t *testing.T, dir, clusterFile string, embedded bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(b, []byte(`"name":"RHIZA_GENERATION_GUARD","value":"before-ack-guard-v1"`)) {
+	if !bytes.Contains(b, []byte(`"name":"RHIZA_GENERATION_GUARD","value":"before-ack-v1"`)) {
 		t.Fatal("missing guard")
 	}
 	var service struct {

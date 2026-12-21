@@ -65,7 +65,7 @@ forward() {
     cat "$tmp/pf"; exit 1
 }
 http() { curl --noproxy '*' --max-time 90 --fail-with-body -sS "$@"; }
-# v0.48.7 multi-platform release; use the same digest for operator and init.
+# v0.49.1 multi-platform release; use the same digest for operator and init.
 rhiza=$(jq -er ".InitImage" "$dir/runtime.json")
 source_uid=
 render() { sed "s/NS_ID/$ns/g;s|IMAGE_REF|$image|g;s|RHIZA_IMAGE|$rhiza|g;s/SOURCE_UID/$source_uid/g" "$dir/$1.yaml"; }
@@ -119,7 +119,7 @@ kc get pods -l "$selector" -o wide
 kc get pods -l "$selector" -o json | jq -e --arg digest "$digest" '
     .items | length==3 and all(.[];
       (.status.containerStatuses[0].imageID | endswith($digest)) and
-      any(.spec.containers[0].env[]; .name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-guard-v1") and
+      any(.spec.containers[0].env[]; .name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-v1") and
       any(.spec.containers[0].env[]; .name=="CONDUCTOR_WORKER_ID" and .valueFrom.fieldRef.fieldPath=="metadata.name"))'
 pods=$(kc get pods -l "$selector" -o json | jq -er '[.items[]|select(.status.containerStatuses[0].ready)|.metadata.name]|select(length==3)|.[]')
 endpoint=/v1/workspaces/ws-local/executions
@@ -192,7 +192,7 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
     restored=$(kc get pods -l "$target_selector" -o json |
         jq -er --arg image "$image" '[.items[] | select(.metadata.deletionTimestamp==null and
             .spec.containers[0].image==$image and .status.containerStatuses[0].ready and
-            any(.spec.containers[0].env[]; .name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-guard-v1"))
+            any(.spec.containers[0].env[]; .name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-v1"))
             | .metadata.name] | select(length==3) | .[]')
     for pod in $restored; do
         echo "restored reader: $pod"

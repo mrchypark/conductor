@@ -1,13 +1,13 @@
-# Kiri: Conductor / Rhiza v0.48.7 Embedded NoPVC
+# Kiri: Conductor / Rhiza v0.49.1 Embedded NoPVC
 
-Use a fresh, isolated namespace only. The v0.48.7 linux/arm64 and amd64 release
+Use a fresh, isolated namespace only. The v0.49.1 linux/arm64 and amd64 release
 is pinned in runtime.json at
-`sha256:de6a25bfe9bb4778d0dfbf67ba2d319dab3fa681564386d5b10b90edd150a06a`. Operator and init share
+`sha256:22d67207b08f823ea8af599318515c547615377d8687cbb5cdfdd555dfd5be1f`. Operator and init share
 that digest. The immutable runtime Secret pins top-level `WriterImage` to
 the exact Conductor OCI digest. No SQLSecret, SQL proxy or second listener.
 
-Require matching v0.48.7 `cluster-crd.yaml` and Go module for deployment. Verify the OCI index
-with `docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.48.7`.
+Require matching v0.49.1 `cluster-crd.yaml` and Go module for deployment. Verify the OCI index
+with `docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.49.1`.
 Static checks do not establish live HA or DR; historical results below retain their original versions.
 
 Conductor must use managedruntime.OpenFromEnvironment and wrap its own
