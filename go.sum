@@ -244,8 +244,8 @@ github.com/mrchypark/gowid-go-sdk v0.1.0 h1:UdOogim73ZxA31OX8jTelq/9lkdj4rNC1Zke
 github.com/mrchypark/gowid-go-sdk v0.1.0/go.mod h1:qTsN/lsgNiqT8bMlmEmaL7hpKwjZSbd8FOkK6AHcqck=
 github.com/mrchypark/latticedb-go v0.17.2 h1:G8rLHnbr2UMM45T3EzZ4AJPIuT4WLWSCuAcdjjKP1FY=
 github.com/mrchypark/latticedb-go v0.17.2/go.mod h1:m/w+Veg+JhzPDccZ0vkOzwZnihYzIZn56g2UFaNmPBI=
-github.com/mrchypark/rhiza v0.49.1 h1:JDJc/J54W5JspvnI48vlQImgaQTbbVtik0WlJUfnAcY=
-github.com/mrchypark/rhiza v0.49.1/go.mod h1:5qlSN/98hmq0KTzdpUXe/Pj+JJai2iNNa8nnVXRwpl0=
+github.com/mrchypark/rhiza v0.51.1 h1:wEn9Ns7qck/Q7nW4sSgWJMypoOYwtRZqTcLa+HSNSYU=
+github.com/mrchypark/rhiza v0.51.1/go.mod h1:5qlSN/98hmq0KTzdpUXe/Pj+JJai2iNNa8nnVXRwpl0=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f h1:KUppIJq7/+SVif2QVs3tOP0zanoHgBEVAwHxUSIzRqU=

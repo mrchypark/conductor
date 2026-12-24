@@ -1,13 +1,13 @@
-# Kiri: Conductor / Rhiza v0.49.1 Embedded NoPVC
+# Kiri: Conductor / Rhiza v0.51.1 Embedded NoPVC
 
-Use a fresh, isolated namespace only. The v0.49.1 linux/arm64 and amd64 release
+Use a fresh, isolated namespace only. The v0.51.1 linux/arm64 and amd64 release
 is pinned in runtime.json at
-`sha256:22d67207b08f823ea8af599318515c547615377d8687cbb5cdfdd555dfd5be1f`. Operator and init share
+`sha256:243aa9c8c7dc5229e924fef6282c8b18b8edff70c9966bf1232ac06c8bf18c4d`. Operator and init share
 that digest. The immutable runtime Secret pins top-level `WriterImage` to
 the exact Conductor OCI digest. No SQLSecret, SQL proxy or second listener.
 
-Require matching v0.49.1 `cluster-crd.yaml` and Go module for deployment. Verify the OCI index
-with `docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.49.1`.
+Require matching v0.51.1 `cluster-crd.yaml` and Go module for deployment. Verify the OCI index
+with `docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.51.1`.
 Static checks do not establish live HA or DR; historical results below retain their original versions.
 
 Conductor must use managedruntime.OpenFromEnvironment and wrap its own
@@ -25,7 +25,7 @@ source sealing. Automatic recovery is OFF.
 Static checks (no cluster or image required):
 
 ```sh
-go test -mod=readonly ./deploy/kiri
+go test -mod=readonly -tags s3 ./deploy/kiri
 for f in scripts/kiri*.sh; do sh -n "$f" || exit 1; done
 shellcheck scripts/kiri*.sh
 ```

@@ -96,7 +96,7 @@ source_uid=
 archive=${1:-$tmp/image.tar}
 if [ "$#" = 0 ]; then
     mkdir "$tmp/build"
-    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o "$tmp/build/conductor" ./cmd/conductor
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -tags s3 -trimpath -o "$tmp/build/conductor" ./cmd/conductor
     docker buildx build --builder kiri-build --platform linux/arm64 --provenance=false \
         --output "type=oci,dest=$archive" -f "$dir/Dockerfile" "$tmp/build"
 fi

@@ -1,17 +1,19 @@
 # syntax=docker/dockerfile:1
 FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 ARG TARGETARCH
+ARG GO_TAGS=""
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 COPY cmd/ cmd/
 COPY internal/ internal/
-# Rhiza v0.49.1 is pure Go; no CGO or native runtime libraries are needed.
+# Rhiza v0.51.1 is pure Go; no CGO or native runtime libraries are needed.
+# Pass GO_TAGS=s3, GO_TAGS=gcs, or GO_TAGS=azure to enable an object-store backend.
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build \
-    -trimpath -buildvcs=false -ldflags="-s -w" \
+    ${GO_TAGS:+-tags "$GO_TAGS"} -trimpath -buildvcs=false -ldflags="-s -w" \
     -o /out/conductor ./cmd/conductor && \
     mkdir -p /out/data && chown 65532:65532 /out/data
 

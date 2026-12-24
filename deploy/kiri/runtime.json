@@ -2,7 +2,7 @@
   "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
   "EvidenceFormat": "rhiza-managed-request-append-only/v1",
   "PeerPort": 9001,
-  "InitImage": "ghcr.io/mrchypark/rhiza-operator@sha256:22d67207b08f823ea8af599318515c547615377d8687cbb5cdfdd555dfd5be1f",
+  "InitImage": "ghcr.io/mrchypark/rhiza-operator@sha256:243aa9c8c7dc5229e924fef6282c8b18b8edff70c9966bf1232ac06c8bf18c4d",
   "ProfileSecretName": "runtime",
   "WriterImage": "IMAGE_REF",
   "Service": "conductor",
