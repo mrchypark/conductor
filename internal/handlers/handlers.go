@@ -105,20 +105,30 @@ type FuncHandler struct {
 	fn       Func
 }
 
-func NewFuncHandler(manifest Manifest, fn Func) (*FuncHandler, error) {
-	if manifest.Key == "" || manifest.Version == "" || fn == nil {
-		return nil, errors.New("handler manifest key/version and function are required")
+func validateManifest(manifest Manifest) error {
+	if manifest.Key == "" || manifest.Version == "" {
+		return errors.New("handler manifest key and version are required")
 	}
 	for name, schema := range map[string]json.RawMessage{"input_schema": manifest.InputSchema, "output_schema": manifest.OutputSchema} {
 		if len(schema) > 0 && string(schema) != "null" {
 			var document any
 			if err := json.Unmarshal(schema, &document); err != nil {
-				return nil, fmt.Errorf("%s must be valid JSON: %w", name, err)
+				return fmt.Errorf("%s must be valid JSON: %w", name, err)
 			}
 			if _, ok := document.(map[string]any); !ok {
-				return nil, fmt.Errorf("%s must be a JSON object", name)
+				return fmt.Errorf("%s must be a JSON object", name)
 			}
 		}
+	}
+	return nil
+}
+
+func NewFuncHandler(manifest Manifest, fn Func) (*FuncHandler, error) {
+	if fn == nil {
+		return nil, errors.New("handler manifest key/version and function are required")
+	}
+	if err := validateManifest(manifest); err != nil {
+		return nil, err
 	}
 	return &FuncHandler{manifest: manifest, fn: fn}, nil
 }

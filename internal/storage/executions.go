@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/mrchypark/conductor/internal/persistence"
-	"github.com/mrchypark/rhiza"
 )
 
 type ExecutionRequestRecord struct {
@@ -174,27 +173,7 @@ func (s *Store) complete(ctx context.Context, id, status string, out []byte, cla
 	x := rows[0]
 	request, ws, task, wf, corr, cause, attemptID, handlerKey, handlerVersion := str(x[0]), str(x[1]), str(x[2]), str(x[3]), str(x[4]), str(x[5]), str(x[6]), str(x[7]), str(x[8])
 	t := ft(n)
-	cb := map[string]any{"callback_id": "cb_" + id, "execution_request_id": request, "execution_id": id, "workspace_id": ws, "provider_key": handlerKey, "provider_run_ref": id, "handler_version": handlerVersion, "runtime_status": status, "attempt_count": a, "result": json.RawMessage(out), "error_class": nil, "error_detail": nil, "occurred_at": t}
-	if task != "" {
-		cb["task_id"] = task
-	}
-	if wf != "" {
-		cb["workflow_instance_id"] = wf
-	}
-	if corr != "" {
-		cb["correlation_id"] = corr
-	}
-	if cause != "" {
-		cb["causation_id"] = cause
-	}
-	if attemptID != "" {
-		cb["attempt_id"] = attemptID
-	}
-	if class != "" {
-		cb["error_class"] = class
-		cb["error_detail"] = msg
-	}
-	payload, e := json.Marshal(cb)
+	payload, e := buildTerminalCallbackPayload(id, request, ws, task, wf, corr, cause, attemptID, handlerKey, handlerVersion, status, a, out, class, msg, t)
 	if e != nil {
 		return e
 	}
@@ -231,7 +210,7 @@ func (s *Store) complete(ctx context.Context, id, status string, out []byte, cla
 		ss = append(ss, stm(`INSERT INTO callback_deliveries(callback_id,execution_id,target_url,payload,status,claim_id,attempt_count,next_attempt_at,last_error,created_at,updated_at) SELECT ?,?,?,?,'pending','',0,?,'',?,? WHERE EXISTS(SELECT 1 FROM terminal_claims WHERE execution_id=? AND claim_id=? AND status=? AND payload=?) ON CONFLICT(callback_id) DO UPDATE SET target_url=excluded.target_url`, `cb_`+id, id, s.callbackTarget, payload, t, t, t, id, claim, status, encodedPayload))
 	}
 	if _, e = s.db.Mutate(ctx, "complete "+id+" "+claim, ss...); e != nil {
-		if status == "succeeded" && errors.Is(e, rhiza.ErrInvalidRequest) && strings.Contains(e.Error(), "encoded command exceeds") {
+		if status == "succeeded" && errors.Is(e, persistence.ErrInvalidRequest) && strings.Contains(e.Error(), "encoded command exceeds") {
 			return s.complete(ctx, id, "failed", nil, "output_too_large", "handler output exceeds the durable command size limit", false, a, lease, token, expired, n)
 		}
 		return e
@@ -262,23 +241,7 @@ func (s *Store) CancelExecution(ctx context.Context, id string) error {
 		attempt = 1
 	}
 	t := now()
-	cb := map[string]any{"callback_id": "cb_" + id, "execution_request_id": request, "execution_id": id, "workspace_id": ws, "provider_key": handlerKey, "provider_run_ref": id, "handler_version": handlerVersion, "runtime_status": "cancelled", "attempt_count": attempt, "result": json.RawMessage(nil), "error_class": "cancelled", "error_detail": "execution cancelled", "occurred_at": t}
-	if task != "" {
-		cb["task_id"] = task
-	}
-	if wf != "" {
-		cb["workflow_instance_id"] = wf
-	}
-	if corr != "" {
-		cb["correlation_id"] = corr
-	}
-	if cause != "" {
-		cb["causation_id"] = cause
-	}
-	if attemptID != "" {
-		cb["attempt_id"] = attemptID
-	}
-	payload, e := json.Marshal(cb)
+	payload, e := buildTerminalCallbackPayload(id, request, ws, task, wf, corr, cause, attemptID, handlerKey, handlerVersion, "cancelled", attempt, nil, "cancelled", "execution cancelled", t)
 	if e != nil {
 		return e
 	}
@@ -342,23 +305,7 @@ func (s *Store) ExpireQueuedExecutions(ctx context.Context, n time.Time) error {
 		if attempt < 1 {
 			attempt = 1
 		}
-		cb := map[string]any{"callback_id": "cb_" + id, "execution_request_id": request, "execution_id": id, "workspace_id": ws, "provider_key": handlerKey, "provider_run_ref": id, "handler_version": handlerVersion, "runtime_status": "timed_out", "attempt_count": attempt, "result": json.RawMessage(nil), "error_class": "credential_expired", "error_detail": "execution credential or deadline expired", "occurred_at": nowStr}
-		if task != "" {
-			cb["task_id"] = task
-		}
-		if wf != "" {
-			cb["workflow_instance_id"] = wf
-		}
-		if corr != "" {
-			cb["correlation_id"] = corr
-		}
-		if cause != "" {
-			cb["causation_id"] = cause
-		}
-		if attemptID != "" {
-			cb["attempt_id"] = attemptID
-		}
-		payload, err := json.Marshal(cb)
+		payload, err := buildTerminalCallbackPayload(id, request, ws, task, wf, corr, cause, attemptID, handlerKey, handlerVersion, "timed_out", attempt, nil, "credential_expired", "execution credential or deadline expired", nowStr)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -384,4 +331,42 @@ func (s *Store) ExpireQueuedExecutions(ctx context.Context, n time.Time) error {
 		}
 	}
 	return firstErr
+}
+
+func buildTerminalCallbackPayload(id, request, ws, task, wf, corr, cause, attemptID, handlerKey, handlerVersion, status string, attempt int, out []byte, class, msg, occurredAt string) ([]byte, error) {
+	cb := map[string]any{
+		"callback_id":          "cb_" + id,
+		"execution_request_id": request,
+		"execution_id":         id,
+		"workspace_id":         ws,
+		"provider_key":         handlerKey,
+		"provider_run_ref":     id,
+		"handler_version":      handlerVersion,
+		"runtime_status":       status,
+		"attempt_count":        attempt,
+		"result":               json.RawMessage(out),
+		"error_class":          nil,
+		"error_detail":         nil,
+		"occurred_at":          occurredAt,
+	}
+	if task != "" {
+		cb["task_id"] = task
+	}
+	if wf != "" {
+		cb["workflow_instance_id"] = wf
+	}
+	if corr != "" {
+		cb["correlation_id"] = corr
+	}
+	if cause != "" {
+		cb["causation_id"] = cause
+	}
+	if attemptID != "" {
+		cb["attempt_id"] = attemptID
+	}
+	if class != "" {
+		cb["error_class"] = class
+		cb["error_detail"] = msg
+	}
+	return json.Marshal(cb)
 }

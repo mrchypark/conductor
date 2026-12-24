@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/mrchypark/conductor/internal/persistence"
-	"github.com/mrchypark/rhiza"
 )
 
 var ErrNotFound = errors.New("execution not found")
@@ -27,7 +26,7 @@ type Store struct {
 }
 
 func LocalConfig(dir string) persistence.Config {
-	return persistence.Config{ClusterID: "conductor-local", NodeID: "n1", DataDir: dir, Members: []rhiza.Member{{ID: "n1"}}}
+	return persistence.Config{ClusterID: "conductor-local", NodeID: "n1", DataDir: dir, Members: []persistence.Member{{ID: "n1"}}}
 }
 
 // OpenManaged owns the operator-provisioned runtime for the store's lifetime.
@@ -159,13 +158,8 @@ func (s *Store) migrate(ctx context.Context) error {
 	if len(rows) != 1 || len(rows[0]) != 1 || str(rows[0][0]) != schemaIdentity {
 		return errors.New("conductor schema initialization was not authoritative")
 	}
-	if err := s.ensureExecutionRequestCredentialSchema(ctx); err != nil {
-		return err
-	}
-	if err := s.ensureWASMHandlerSchema(ctx); err != nil {
-		return err
-	}
-	return s.ensureRedesignSchema(ctx)
+	// Fresh DDL above already creates every table, column, and index.
+	return nil
 }
 
 // Execution credentials are a companion record so requests keep the original
@@ -204,6 +198,14 @@ func (s *Store) hasColumn(ctx context.Context, table, column string) (bool, erro
 	return false, nil
 }
 
+func (s *Store) hasTable(ctx context.Context, table string) (bool, error) {
+	rows, err := s.db.StartupQuery(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name='`+table+`'`)
+	if err != nil {
+		return false, err
+	}
+	return len(rows) == 1, nil
+}
+
 func (s *Store) ensureRedesignSchema(ctx context.Context) error {
 	var stmts []persistence.Statement
 	for _, col := range []struct {
@@ -226,12 +228,20 @@ func (s *Store) ensureRedesignSchema(ctx context.Context) error {
 			stmts = append(stmts, st(`ALTER TABLE `+col.table+` ADD COLUMN `+col.name+` `+col.def))
 		}
 	}
-	stmts = append(stmts,
-		st(`CREATE INDEX IF NOT EXISTS idx_executions_claim ON executions(status,priority DESC,created_at ASC,id)`),
-		st(`CREATE INDEX IF NOT EXISTS idx_executions_expiry ON executions(status,expires_at)`),
-		st(`CREATE TABLE IF NOT EXISTS starlark_handlers(workspace_id TEXT NOT NULL,handler_key TEXT NOT NULL,version TEXT NOT NULL,manifest_json BLOB NOT NULL,source BLOB NOT NULL,max_steps INTEGER NOT NULL,source_hash TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(workspace_id,handler_key,version))`),
-		st(`CREATE TABLE IF NOT EXISTS custom_connectors(workspace_id TEXT NOT NULL,provider_key TEXT NOT NULL,provider_info_json BLOB NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(workspace_id,provider_key))`),
-	)
+	hasStarlark, err := s.hasTable(ctx, "starlark_handlers")
+	if err != nil {
+		return err
+	}
+	if !hasStarlark {
+		stmts = append(stmts, st(`CREATE TABLE IF NOT EXISTS starlark_handlers(workspace_id TEXT NOT NULL,handler_key TEXT NOT NULL,version TEXT NOT NULL,manifest_json BLOB NOT NULL,source BLOB NOT NULL,max_steps INTEGER NOT NULL,source_hash TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(workspace_id,handler_key,version))`))
+	}
+	hasCustom, err := s.hasTable(ctx, "custom_connectors")
+	if err != nil {
+		return err
+	}
+	if !hasCustom {
+		stmts = append(stmts, st(`CREATE TABLE IF NOT EXISTS custom_connectors(workspace_id TEXT NOT NULL,provider_key TEXT NOT NULL,provider_info_json BLOB NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(workspace_id,provider_key))`))
+	}
 	if hasWS, err := s.hasColumn(ctx, "handler_manifests", "workspace_id"); err != nil {
 		return err
 	} else if !hasWS {
@@ -252,7 +262,14 @@ func (s *Store) ensureRedesignSchema(ctx context.Context) error {
 			st(`ALTER TABLE wasm_handlers_new RENAME TO wasm_handlers`),
 		)
 	}
-	_, err := s.db.Mutate(ctx, "migrate redesign schema", stmts...)
+	if len(stmts) == 0 {
+		return nil
+	}
+	stmts = append(stmts,
+		st(`CREATE INDEX IF NOT EXISTS idx_executions_claim ON executions(status,priority DESC,created_at ASC,id)`),
+		st(`CREATE INDEX IF NOT EXISTS idx_executions_expiry ON executions(status,expires_at)`),
+	)
+	_, err = s.db.Mutate(ctx, "migrate redesign schema", stmts...)
 	return err
 }
 func st(q string) persistence.Statement { return persistence.Statement{SQL: q} }

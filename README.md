@@ -17,7 +17,7 @@ not interpret workflow graphs.
 
 Prerequisites:
 
-- **Go 1.27.1 or newer**, matching `go.mod` (CI targets Go 1.27.x).
+- **Go 1.27.5 or newer**, matching `go.mod` (CI targets Go 1.27.x).
 - Git and network access to download Go modules; curl for the example below.
 - Docker with BuildKit/buildx for container builds, if needed.
 
@@ -180,11 +180,15 @@ document for the runtime constraints.
 ## Persistence, HA, and migration
 
 For operator-managed HA, see the [Kiri Embedded GuardOnly profile](deploy/kiri/README.md).
-With Rhiza v0.49.1 the Conductor process hosts managed SQL and answers operator
+With Rhiza v0.51.1 the Conductor process hosts managed SQL and answers operator
 challenges on `/recovery/probe` on its application listener. Allow the operator
 to reach this path directly; do not expose it through public ingress. The probe
 uses Rhiza authentication and a fresh nonce, not application credentials or
 `/readyz`. Standalone and remote SQL clients do not serve this probe.
+
+Container images are published per object-store backend: `conductor:<version>`
+(standalone, no object-store SDKs), `conductor:<version>-s3`,
+`conductor:<version>-gcs`, and `conductor:<version>-az`.
 
 Standalone operation uses embedded Rhiza without an external object store.
 Multi-node HA requires an explicit shared S3-compatible store. Give each process
@@ -204,15 +208,6 @@ settings are `CONDUCTOR_RHIZA_S3_PROVIDER`, `_ENDPOINT`, `_BUCKET`, `_PREFIX`,
 `_REGION`, `_ACCESS_KEY`, `_SECRET_KEY`, `_SESSION_TOKEN`, and `_INSECURE` (each
 suffix uses the `CONDUCTOR_RHIZA_S3` prefix). An endpoint without a provider selects
 `s3`. These map to Rhiza's `ObjStore*` configuration.
-
-**Rhiza v0.12.0 → v0.18.0 migration warning:** never open an existing v0.12.0
-store directly with v0.18.0. SQL execution policy and WAL formats changed.
-Standalone and HA deployments both require logical application-data migration to
-new data directories and a separate cluster/object-store namespace. Preserve the
-old binary and store, and reconcile in-flight executions and callback results
-before migration. Copying old checkpoints/WALs and mixed-version HA rolling
-upgrades are unsupported. Follow the
-[Rhiza migration procedure](https://github.com/mrchypark/rhiza/blob/v0.18.0/docs/sql-execution-policy.md).
 
 ## Development
 

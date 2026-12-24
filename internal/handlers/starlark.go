@@ -46,7 +46,7 @@ type StarlarkHandler struct {
 }
 
 func NewStarlarkHandler(spec StarlarkSpec) (*StarlarkHandler, error) {
-	if _, err := NewFuncHandler(spec.Manifest, func(context.Context, Request) (Result, error) { return Result{}, nil }); err != nil {
+	if err := validateManifest(spec.Manifest); err != nil {
 		return nil, err
 	}
 	if len(spec.Source) == 0 {
@@ -115,7 +115,10 @@ func (h *StarlarkHandler) Execute(ctx context.Context, req Request) (Result, err
 	callCount := 0
 	hostFn := HostConnectorFromContext(ctx)
 	connectorMod := starlarkConnectorModule(ctx, hostFn, &callCount)
-	globals, err := runStarlarkProgram(ctx, h.program, h.maxSteps, connectorMod)
+	thread := newStarlarkThread(ctx, h.maxSteps)
+	done := watchStarlarkContext(ctx, thread)
+	defer done()
+	globals, err := h.program.Init(thread, starlarkPredeclared(connectorMod))
 	if err != nil {
 		return Result{}, classifyStarlarkError(ctx, err)
 	}
@@ -123,9 +126,6 @@ func (h *StarlarkHandler) Execute(ctx context.Context, req Request) (Result, err
 	if !ok {
 		return Result{}, &Error{Class: "starlark_runtime", Message: "run function not found"}
 	}
-	thread := newStarlarkThread(ctx, h.maxSteps)
-	done := watchStarlarkContext(ctx, thread)
-	defer done()
 	ret, err := starlark.Call(thread, runFn, starlark.Tuple{inputVal}, nil)
 	if err != nil {
 		return Result{}, classifyStarlarkError(ctx, err)

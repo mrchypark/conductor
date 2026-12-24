@@ -16,7 +16,7 @@ import (
 	"github.com/mrchypark/rhiza"
 )
 
-// remoteSQL speaks the private v0.35 reference-host API, not the embedded
+// remoteSQL speaks the private reference-host SQL API, not the embedded
 // operator endpoint. The bearer grants administrative access to that host.
 type remoteSQL struct {
 	origin, token string
@@ -116,7 +116,7 @@ func (r *remoteSQL) Execute(ctx context.Context, req rhiza.ExecuteRequest) (rhiz
 	if err := r.call(ctx, "/execute", req, &resp); err != nil {
 		return resp, err
 	}
-	if resp.Slot == 0 || (resp.Status != "committed" && resp.Status != "rejected") {
+	if resp.Slot == 0 || !terminalStatus(string(resp.Status)) {
 		return resp, rhiza.ErrCommitUnknown
 	}
 	return resp, nil

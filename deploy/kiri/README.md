@@ -64,8 +64,7 @@ credentials. This is not a cloud-provider contract suite or a durable backup.
   and requires explicit storage rejection on every old voter, with the
   rejected execution IDs absent from the restored deployment.
   A disconnected voter is not proof of rejection. This is not an automatic
-  recovery or production fencing test. Do not apply the historical
-  recovery.yaml RhizaRecovery template for this path. The separate
+  recovery or production fencing test. The separate
   scripts/kiri-dr.sh and dr/ fixtures remain reference-host SQL experiments.
 
 Exit 0 means the selected checks passed, 1 (or another tool error) is failure,

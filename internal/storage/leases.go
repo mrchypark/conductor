@@ -9,6 +9,8 @@ import (
 	"github.com/mrchypark/conductor/internal/persistence"
 )
 
+const inlineCredentialPredicate = "e.handler_key='connector.credentials.invoke' AND e.handler_version IN('2','3')"
+
 type LeaseRecord struct {
 	ID            string    `json:"lease_id"`
 	ExecutionID   string    `json:"execution_id"`
@@ -41,9 +43,9 @@ func (s *Store) acquireLease(ctx context.Context, executionID, worker string, tt
 	id = "lease_" + id
 	n := time.Now().UTC()
 	t, x := ft(n), ft(n.Add(ttl))
-	claimable := "e.status IN('queued','retry_wait') AND NOT (e.handler_key='connector.credentials.invoke' AND e.handler_version IN('2','3'))"
+	claimable := "e.status IN('queued','retry_wait') AND NOT (" + inlineCredentialPredicate + ")"
 	if inline {
-		claimable = "e.status='inline_pending' AND e.handler_key='connector.credentials.invoke' AND e.handler_version IN('2','3')"
+		claimable = "e.status='inline_pending' AND " + inlineCredentialPredicate
 	}
 	ss := []persistence.Statement{
 		stm(`INSERT INTO leases(lease_id,execution_id,attempt_number,worker_id,fencing_token,expires_at,created_at,updated_at,status) SELECT ?,e.id,?,?,COALESCE((SELECT fencing_token FROM leases WHERE execution_id=e.id),0)+1,?,?,?,'active' FROM executions e WHERE e.id=? AND `+claimable+` ON CONFLICT(execution_id) DO UPDATE SET lease_id=excluded.lease_id,attempt_number=excluded.attempt_number,worker_id=excluded.worker_id,fencing_token=excluded.fencing_token,expires_at=excluded.expires_at,updated_at=excluded.updated_at,status='active'`, id, attempt, worker, x, t, t, executionID),
@@ -118,8 +120,8 @@ func (s *Store) ReleaseLease(ctx context.Context, id string, token int64) error 
 	if e != nil {
 		return e
 	}
-	l, e := s.Lease(ctx, id)
-	if e != nil || l.FencingToken != token {
+	rows, e := s.db.Query(ctx, `SELECT fencing_token,status FROM leases WHERE lease_id=?`, id)
+	if e != nil || len(rows) != 1 || i64(rows[0][0]) != token || str(rows[0][1]) != "released" {
 		return errors.New("lease is stale or already released")
 	}
 	return nil
@@ -192,7 +194,7 @@ func (s *Store) RecoverExpiredInlineLeases(ctx context.Context, n time.Time) err
 }
 
 func (s *Store) recoverExpiredLeases(ctx context.Context, n time.Time, inlineOnly bool) error {
-	pending, e := s.db.Query(ctx, `SELECT id FROM executions WHERE status='inline_pending' AND handler_key='connector.credentials.invoke' AND handler_version IN('2','3') AND updated_at<=?`, ft(n.Add(-time.Minute)))
+	pending, e := s.db.Query(ctx, `SELECT id FROM executions e WHERE e.status='inline_pending' AND `+inlineCredentialPredicate+` AND e.updated_at<=?`, ft(n.Add(-time.Minute)))
 	if e != nil {
 		return e
 	}
@@ -211,7 +213,7 @@ func (s *Store) recoverExpiredLeases(ctx context.Context, n time.Time, inlineOnl
 			firstErr = err
 		}
 	}
-	const inline = `(l.worker_id='inline:'||e.id OR (e.handler_key='connector.credentials.invoke' AND e.handler_version IN('2','3')))`
+	const inline = `(l.worker_id='inline:'||e.id OR (` + inlineCredentialPredicate + `))`
 	query := `SELECT e.id,l.lease_id,l.fencing_token,l.attempt_number,CASE WHEN ` + inline + ` THEN 1 ELSE r.max_attempts END FROM executions e JOIN leases l ON l.execution_id=e.id JOIN execution_requests r ON r.id=e.execution_request_id WHERE e.status='running' AND l.status='active' AND l.expires_at<=?`
 	if inlineOnly {
 		query += ` AND ` + inline

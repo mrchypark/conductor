@@ -1,8 +1,0 @@
-apiVersion: rhiza.mrchypark.dev/v1alpha2
-kind: RhizaRecovery
-metadata: {name: restore}
-spec:
-  target: {name: conductor, uid: TARGET_UID}
-  expectedGeneration: OLD_GENERATION
-  activeDeadlineSeconds: 180
-  backoffLimit: 1

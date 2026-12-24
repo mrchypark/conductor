@@ -56,7 +56,11 @@ func LoadCatalog() (*Catalog, error) {
 	}, nil
 }
 
-func (c *Catalog) SetBusinessClient(client *BusinessClient) { c.business = client }
+func (c *Catalog) SetBusinessClient(client *BusinessClient) {
+	c.mu.Lock()
+	c.business = client
+	c.mu.Unlock()
+}
 
 func (c *Catalog) Names() []string {
 	return c.NamesForWorkspace("")
@@ -88,21 +92,26 @@ func (c *Catalog) Info(name string, vars ...catalogreplacer.CatalogVariable) (*p
 
 // SetCustomLookup installs the authoritative workspace lookup before serving.
 func (c *Catalog) SetCustomLookup(lookup func(context.Context, string, string) (*providers.ProviderInfo, error), allowInsecure bool) {
+	c.mu.Lock()
 	c.lookup, c.allowInsecure = lookup, allowInsecure
+	c.mu.Unlock()
 }
 
 func (c *Catalog) Resolve(ctx context.Context, workspaceID, name string) (*providers.ProviderInfo, error) {
-	if workspaceID == "" || c.lookup == nil {
+	c.mu.RLock()
+	lookup, allowInsecure := c.lookup, c.allowInsecure
+	c.mu.RUnlock()
+	if workspaceID == "" || lookup == nil {
 		return c.InfoForWorkspace(workspaceID, name)
 	}
-	info, err := c.lookup(ctx, workspaceID, name)
+	info, err := lookup(ctx, workspaceID, name)
 	if err != nil {
 		return nil, err
 	}
 	if info == nil {
 		return c.Info(name)
 	}
-	if err := validateCustom(workspaceID, name, info, c.allowInsecure); err != nil {
+	if err := validateCustom(workspaceID, name, info, allowInsecure); err != nil {
 		return nil, err
 	}
 	return info, nil

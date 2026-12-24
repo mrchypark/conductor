@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/mrchypark/conductor/internal/handlers"
+	"github.com/mrchypark/conductor/internal/persistence"
 	"github.com/mrchypark/conductor/internal/storage"
-	"github.com/mrchypark/rhiza"
 )
 
 type Actor struct {
@@ -272,7 +272,11 @@ func (s *Service) Fail(ctx context.Context, workerID, leaseID string, fencingTok
 	if lease.ExecutionID != executionID || lease.AttemptNumber != attempt {
 		return Execution{}, errors.New("lease does not match execution attempt")
 	}
-	request, err := s.store.GetExecutionRequest(ctx, strings.TrimPrefix(executionID, "exec_"))
+	execRecord, err := s.store.GetExecution(ctx, executionID)
+	if err != nil {
+		return Execution{}, err
+	}
+	request, err := s.store.GetExecutionRequest(ctx, execRecord.ExecutionRequestID)
 	if err != nil {
 		return Execution{}, err
 	}
@@ -281,15 +285,7 @@ func (s *Service) Fail(ctx context.Context, workerID, leaseID string, fencingTok
 		maxAttempts = 1
 	}
 	if failure.Retryable && attempt < maxAttempts {
-		delay := request.RetryBackoff
-		if delay <= 0 {
-			delay = time.Second
-		}
-		if request.RetryBackoffMode == "exponential" {
-			for i := 1; i < attempt && delay <= time.Duration(math.MaxInt64/2); i++ {
-				delay *= 2
-			}
-		}
+		delay := nextBackoff(request.RetryBackoff, request.RetryBackoffMode, attempt)
 		if err := s.store.RetryExecutionWithLease(ctx, leaseID, fencingToken, executionID, attempt, failure.Class, failure.Message, time.Now().UTC().Add(delay)); err != nil {
 			return Execution{}, err
 		}
@@ -354,7 +350,7 @@ func (s *Service) Submit(ctx context.Context, request ExecutionRequest) (Executi
 	}
 	created, err := s.store.CreateExecution(ctx, toRecord(request), id)
 	if err != nil {
-		if errors.Is(err, rhiza.ErrCommitUnknown) {
+		if errors.Is(err, persistence.ErrCommitUnknown) {
 			return Execution{}, err
 		}
 		if conflictErr := s.checkIdempotencyKey(ctx, request); conflictErr != nil {
@@ -594,15 +590,7 @@ func (s *Service) executeClaim(ctx context.Context, request ExecutionRequest, le
 		}
 		failure := classify(execErr)
 		if failure.Retryable && attempt < maxAttempts {
-			delay := request.Retry.Backoff
-			if delay <= 0 {
-				delay = time.Second
-			}
-			if request.Retry.BackoffMode == "exponential" {
-				for i := 1; i < attempt && delay <= time.Duration(math.MaxInt64/2); i++ {
-					delay *= 2
-				}
-			}
+			delay := nextBackoff(request.Retry.Backoff, request.Retry.BackoffMode, attempt)
 			return s.store.RetryExecutionWithLease(ctx, lease.ID, lease.FencingToken, lease.ExecutionID, attempt, failure.Class, failure.Message, time.Now().UTC().Add(delay))
 		}
 		_, err = s.finishLease(ctx, lease, lease.ExecutionID, nil, failure, attempt)
@@ -656,7 +644,7 @@ func (s *Service) SubmitAndExecute(ctx context.Context, request ExecutionRequest
 	}
 	created, lease, err := s.store.CreateInlineExecution(ctx, toRecord(request), executionID, leaseTTL)
 	if err != nil {
-		if errors.Is(err, rhiza.ErrCommitUnknown) {
+		if errors.Is(err, persistence.ErrCommitUnknown) {
 			return Execution{}, err
 		}
 		if conflictErr := s.checkIdempotencyKey(ctx, request); conflictErr != nil {
@@ -863,21 +851,21 @@ func executionFromRecord(record storage.ExecutionRecord) Execution {
 }
 
 func (s *Service) Cancel(ctx context.Context, id string) (Execution, error) {
-	e, err := s.Get(ctx, id)
-	if err != nil {
-		return Execution{}, err
-	}
-	if e.Status == "succeeded" || e.Status == "failed" || e.Status == "timed_out" || e.Status == "cancelled" {
-		return e, nil
-	}
-	if err := s.store.CancelExecution(ctx, id); err != nil {
-		return Execution{}, err
-	}
-	return s.Get(ctx, id)
+	return s.cancelExecution(ctx, "", id)
 }
 
 func (s *Service) CancelForWorkspace(ctx context.Context, workspaceID, id string) (Execution, error) {
-	e, err := s.GetForWorkspace(ctx, workspaceID, id)
+	return s.cancelExecution(ctx, workspaceID, id)
+}
+
+func (s *Service) cancelExecution(ctx context.Context, workspaceID, id string) (Execution, error) {
+	get := func() (Execution, error) {
+		if workspaceID != "" {
+			return s.GetForWorkspace(ctx, workspaceID, id)
+		}
+		return s.Get(ctx, id)
+	}
+	e, err := get()
 	if err != nil {
 		return Execution{}, err
 	}
@@ -887,7 +875,7 @@ func (s *Service) CancelForWorkspace(ctx context.Context, workspaceID, id string
 	if err := s.store.CancelExecution(ctx, id); err != nil {
 		return Execution{}, err
 	}
-	return s.GetForWorkspace(ctx, workspaceID, id)
+	return get()
 }
 
 func (s *Service) Events(ctx context.Context, id string) ([]storage.ExecutionEventRecord, error) {
@@ -966,7 +954,7 @@ func classify(err error) *handlers.Error {
 	return &handlers.Error{Class: "handler_error", Message: err.Error()}
 }
 
-func waitBackoff(ctx context.Context, base time.Duration, mode string, attempt int) error {
+func nextBackoff(base time.Duration, mode string, attempt int) time.Duration {
 	if base <= 0 {
 		base = time.Second
 	}
@@ -976,7 +964,11 @@ func waitBackoff(ctx context.Context, base time.Duration, mode string, attempt i
 			delay *= 2
 		}
 	}
-	timer := time.NewTimer(delay)
+	return delay
+}
+
+func waitBackoff(ctx context.Context, base time.Duration, mode string, attempt int) error {
+	timer := time.NewTimer(nextBackoff(base, mode, attempt))
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():

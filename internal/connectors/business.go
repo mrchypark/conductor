@@ -10,7 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
+
+var defaultBusinessHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 // BusinessClient calls a business service's typed connector API over HTTPS;
 // it never shares the service's database with Conductor.
@@ -93,7 +96,7 @@ func (c *BusinessClient) Invoke(ctx context.Context, operation string, input any
 	}
 	client := c.Client
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultBusinessHTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {

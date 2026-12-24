@@ -19,8 +19,14 @@ import (
 )
 
 type Config = rhiza.Config
+type Member = rhiza.Member
 type Statement = rhiza.SQLStatement
 type Receipt = rhiza.MutationReceipt
+
+var (
+	ErrCommitUnknown  = rhiza.ErrCommitUnknown
+	ErrInvalidRequest = rhiza.ErrInvalidRequest
+)
 
 type engine interface {
 	Execute(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error)
@@ -74,9 +80,6 @@ func OpenManaged(ctx context.Context) (*DB, error) {
 
 func (d *DB) Close() error { return d.close() }
 
-// LocalReady reports only local recovery and catch-up. Use Ready for traffic.
-func (d *DB) LocalReady() bool { return d.localReady(context.Background()) == nil }
-
 // StartupQuery waits for managed catch-up and a linearizable read within
 // the caller's startup budget. Never retry a migration write here.
 func (d *DB) StartupQuery(ctx context.Context, sql string) ([][]any, error) {
@@ -103,7 +106,7 @@ func (d *DB) StartupQuery(ctx context.Context, sql string) ([][]any, error) {
 		// Rhiza refuses initial admission while repair owns the control
 		// slot. Keep the runtime alive but repeat both checks before any DDL.
 		// This untyped refusal is not permission to retry a mutation.
-		if !transientAdmission(err) && err.Error() != "initial admission has pending control or closed repair" {
+		if !transientAdmission(err) {
 			return nil, err
 		}
 		select {
@@ -150,53 +153,66 @@ func (d *DB) Mutate(ctx context.Context, operation string, statements ...Stateme
 	if err := rhiza.ValidateExecuteRequest(req); err != nil {
 		return Receipt{}, err
 	}
-	savepointRetries := 0
-	delay := 10 * time.Millisecond
 	_, hasDeadline := ctx.Deadline()
 	var deadline time.Time
 	if !hasDeadline {
 		deadline = time.Now().Add(15 * time.Second)
 	}
-	for {
+
+	// The reference host has no exact-selector recovery API. Never
+	// replay a transport failure or use its unscoped /recover-pending.
+	if _, remote := d.db.(*remoteSQL); remote {
 		response, err := d.db.Execute(ctx, req)
-		// The reference host has no exact-selector recovery API. Never
-		// replay a transport failure or use its unscoped /recover-pending.
-		if _, remote := d.db.(*remoteSQL); remote && err != nil {
+		if err != nil {
 			return Receipt{}, err
 		}
-		if host, managed := d.db.(managedHost); managed && err != nil {
-			var refused *managedsql.SQLNotSubmittedError
-			if errors.As(err, &refused) && refused.Stage == managedsql.SQLStageAdmission &&
-				!refused.RecoveryRequired && transientAdmission(refused.Cause) &&
-				!errors.Is(err, rhiza.ErrCommitUnknown) && !errors.Is(err, managedsql.ErrSQLRecoveryRequired) {
-				if !hasDeadline && !time.Now().Before(deadline) {
-					return Receipt{}, err
-				}
-				select {
-				case <-ctx.Done():
-					return Receipt{}, errors.Join(ctx.Err(), err)
-				case <-time.After(200 * time.Millisecond):
-					continue
-				}
-			}
-			if !errors.Is(err, rhiza.ErrCommitUnknown) && !errors.Is(err, managedsql.ErrSQLRecoveryRequired) {
+		return finalizeExecuteResponse(response)
+	}
+	if host, managed := d.db.(managedHost); managed {
+		return d.mutateManaged(ctx, host, req, id, hasDeadline, deadline)
+	}
+	return d.mutateEmbedded(ctx, req, hasDeadline, deadline)
+}
+
+func (d *DB) mutateManaged(ctx context.Context, host managedHost, req rhiza.ExecuteRequest, id string, hasDeadline bool, deadline time.Time) (Receipt, error) {
+	for {
+		response, err := host.Execute(ctx, req)
+		if err == nil {
+			return finalizeExecuteResponse(response)
+		}
+		var refused *managedsql.SQLNotSubmittedError
+		if errors.As(err, &refused) && refused.Stage == managedsql.SQLStageAdmission &&
+			!refused.RecoveryRequired && transientAdmission(refused.Cause) &&
+			!errors.Is(err, rhiza.ErrCommitUnknown) && !errors.Is(err, managedsql.ErrSQLRecoveryRequired) {
+			if !hasDeadline && !time.Now().Before(deadline) {
 				return Receipt{}, err
 			}
-			result, recoveryErr := host.RecoverRequest(ctx, network.RequestStatusRequest{Kind: "sql", RequestID: id})
-			if recoveryErr != nil || result.SQL == nil || result.Kind != "sql" || string(result.RequestID) != id ||
-				result.SQL.Slot == 0 || !terminalStatus(string(result.SQL.Status)) {
-				return Receipt{}, errors.Join(err, recoveryErr, rhiza.ErrCommitUnknown)
+			select {
+			case <-ctx.Done():
+				return Receipt{}, errors.Join(ctx.Err(), err)
+			case <-time.After(200 * time.Millisecond):
+				continue
 			}
-			response, err = *result.SQL, nil
 		}
+		if !errors.Is(err, rhiza.ErrCommitUnknown) && !errors.Is(err, managedsql.ErrSQLRecoveryRequired) {
+			return Receipt{}, err
+		}
+		result, recoveryErr := host.RecoverRequest(ctx, network.RequestStatusRequest{Kind: "sql", RequestID: id})
+		if recoveryErr != nil || result.SQL == nil || result.Kind != "sql" || string(result.RequestID) != id ||
+			result.SQL.Slot == 0 || !terminalStatus(string(result.SQL.Status)) {
+			return Receipt{}, errors.Join(err, recoveryErr, rhiza.ErrCommitUnknown)
+		}
+		return finalizeExecuteResponse(*result.SQL)
+	}
+}
+
+func (d *DB) mutateEmbedded(ctx context.Context, req rhiza.ExecuteRequest, hasDeadline bool, deadline time.Time) (Receipt, error) {
+	savepointRetries := 0
+	delay := 10 * time.Millisecond
+	for {
+		response, err := d.db.Execute(ctx, req)
 		if err == nil {
-			if response.Slot == 0 || !terminalStatus(string(response.Status)) {
-				return Receipt{}, rhiza.ErrCommitUnknown
-			}
-			if string(response.Status) == "rejected" {
-				return response.MutationReceipt, &RejectedError{Code: response.ErrorCode}
-			}
-			return response.MutationReceipt, nil
+			return finalizeExecuteResponse(response)
 		}
 		if !retryableMutationError(err, savepointRetries) {
 			return Receipt{}, err
@@ -223,6 +239,16 @@ func (d *DB) Mutate(ctx context.Context, operation string, statements ...Stateme
 	}
 }
 
+func finalizeExecuteResponse(response rhiza.ExecuteResponse) (Receipt, error) {
+	if response.Slot == 0 || !terminalStatus(string(response.Status)) {
+		return Receipt{}, rhiza.ErrCommitUnknown
+	}
+	if string(response.Status) == "rejected" {
+		return response.MutationReceipt, &RejectedError{Code: response.ErrorCode}
+	}
+	return response.MutationReceipt, nil
+}
+
 func terminalStatus(status string) bool {
 	return status == "applied" || status == "committed" || status == "rejected"
 }
@@ -238,14 +264,6 @@ func lostRhizaSavepoint(err error) bool {
 
 func (d *DB) Query(ctx context.Context, sql string, args ...any) ([][]any, error) {
 	response, err := d.db.Query(ctx, rhiza.QueryRequest{SQL: sql, Args: args, Consistency: rhiza.ConsistencyLinearizable})
-	if err != nil {
-		return nil, err
-	}
-	return response.Rows, nil
-}
-
-func (d *DB) QueryLocal(ctx context.Context, sql string, args ...any) ([][]any, error) {
-	response, err := d.db.Query(ctx, rhiza.QueryRequest{SQL: sql, Args: args, Consistency: rhiza.ConsistencyLocal})
 	if err != nil {
 		return nil, err
 	}

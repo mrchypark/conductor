@@ -80,7 +80,6 @@ func loadWASMHandlers(ctx context.Context, store *storage.Store, registry *handl
 		if manifest.Key != record.HandlerKey || manifest.Version != record.Version {
 			return fmt.Errorf("wasm handler %s/%s@%s manifest identity mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
 		}
-		record := record
 		loader := func(loadCtx context.Context) ([]byte, error) {
 			artifact, err := fetch(loadCtx, record.ArtifactRef)
 			if err != nil {
@@ -284,7 +283,7 @@ func run(addr, dsn string) (err error) {
 	callbackDelivery := &callbacks.Delivery{Store: store, Token: os.Getenv("CONDUCTOR_CALLBACK_TOKEN")}
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	callbackDone := make(chan struct{})
-	defer func() { stopWorker(); <-callbackDone }()
+	defer func() { <-callbackDone }()
 	go func() {
 		defer close(callbackDone)
 		ticker := time.NewTicker(time.Second)

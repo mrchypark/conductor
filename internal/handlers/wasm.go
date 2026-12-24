@@ -89,7 +89,7 @@ func (r *WASMRuntime) NewLazyHandler(spec WASMSpec) (*WASMHandler, error) {
 	if r == nil || r.runtime == nil {
 		return nil, errors.New("wasm runtime is required")
 	}
-	if _, err := NewFuncHandler(spec.Manifest, func(context.Context, Request) (Result, error) { return Result{}, nil }); err != nil {
+	if err := validateManifest(spec.Manifest); err != nil {
 		return nil, err
 	}
 	if spec.Load == nil {

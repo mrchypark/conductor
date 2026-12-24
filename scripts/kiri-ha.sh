@@ -65,13 +65,13 @@ forward() {
     cat "$tmp/pf"; exit 1
 }
 http() { curl --noproxy '*' --max-time 90 --fail-with-body -sS "$@"; }
-# v0.49.1 multi-platform release; use the same digest for operator and init.
+# v0.51.1 multi-platform release; use the same digest for operator and init.
 rhiza=$(jq -er ".InitImage" "$dir/runtime.json")
 source_uid=
 render() { sed "s/NS_ID/$ns/g;s|IMAGE_REF|$image|g;s|RHIZA_IMAGE|$rhiza|g;s/SOURCE_UID/$source_uid/g" "$dir/$1.yaml"; }
 archive=${1:-$tmp/image.tar}
 if [ "$#" = 0 ]; then
-    docker buildx build --builder kiri-build --platform linux/arm64 --provenance=false --output "type=oci,dest=$archive" .
+    docker buildx build --builder kiri-build --platform linux/arm64 --provenance=false --build-arg GO_TAGS=s3 --output "type=oci,dest=$archive" .
 fi
 mkdir "$tmp/oci"
 tar -xf "$archive" -C "$tmp/oci"
