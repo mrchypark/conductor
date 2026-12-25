@@ -5,7 +5,7 @@ metadata:
 spec:
   logicalID: NS_ID
   replicas: 3
-  automaticRecovery: "OFF"
+  automaticRecovery: "A"
   genesisIntent: Create
   applicationProtocol: rhiza-managed-request-append-only/v1
   deletionPolicy: Delete

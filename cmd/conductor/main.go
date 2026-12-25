@@ -286,12 +286,25 @@ func run(addr, dsn string) (err error) {
 	defer func() { <-callbackDone }()
 	go func() {
 		defer close(callbackDone)
+		var cbNotify <-chan uint64
+		if ch, cancelWatch, err := store.Persistence().WatchTables("callback_deliveries"); err == nil {
+			cbNotify = ch
+			defer cancelWatch()
+		}
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-workerCtx.Done():
 				return
+			case _, ok := <-cbNotify:
+				if !ok {
+					cbNotify = nil
+					continue
+				}
+				if err := callbackDelivery.RunOnce(workerCtx); err != nil {
+					log.Printf("callback delivery: %v", err)
+				}
 			case <-ticker.C:
 				if err := callbackDelivery.RunOnce(workerCtx); err != nil {
 					log.Printf("callback delivery: %v", err)
@@ -402,6 +415,51 @@ func rhizaConfig(dataDir string) (persistence.Config, error) {
 			return persistence.Config{}, fmt.Errorf("parse CONDUCTOR_RHIZA_S3_INSECURE: %w", err)
 		}
 		config.ObjStoreInsecure = insecure
+	}
+	if value := os.Getenv("CONDUCTOR_RHIZA_LOCAL"); value != "" {
+		local, err := strconv.ParseBool(value)
+		if err != nil {
+			return persistence.Config{}, fmt.Errorf("parse CONDUCTOR_RHIZA_LOCAL: %w", err)
+		}
+		config.Local = local
+	}
+	if value := os.Getenv("CONDUCTOR_RHIZA_DURABILITY"); value != "" {
+		config.ObjStoreDurability = persistence.ObjectStoreDurability(value)
+	}
+	if value := os.Getenv("CONDUCTOR_RHIZA_ARCHIVE_COMPRESSION"); value != "" {
+		compress, err := strconv.ParseBool(value)
+		if err != nil {
+			return persistence.Config{}, fmt.Errorf("parse CONDUCTOR_RHIZA_ARCHIVE_COMPRESSION: %w", err)
+		}
+		config.ObjStoreArchiveCompression = compress
+	}
+	if value := os.Getenv("CONDUCTOR_RHIZA_ARCHIVE_INLINE"); value != "" {
+		inline, err := strconv.ParseBool(value)
+		if err != nil {
+			return persistence.Config{}, fmt.Errorf("parse CONDUCTOR_RHIZA_ARCHIVE_INLINE: %w", err)
+		}
+		config.ObjStoreArchiveInline = inline
+	}
+	if value := os.Getenv("CONDUCTOR_RHIZA_GC_INTERVAL"); value != "" {
+		d, err := time.ParseDuration(value)
+		if err != nil {
+			return persistence.Config{}, fmt.Errorf("parse CONDUCTOR_RHIZA_GC_INTERVAL: %w", err)
+		}
+		config.ObjStoreGCInterval = d
+	}
+	if value := os.Getenv("CONDUCTOR_RHIZA_GC_GRACE_PERIOD"); value != "" {
+		d, err := time.ParseDuration(value)
+		if err != nil {
+			return persistence.Config{}, fmt.Errorf("parse CONDUCTOR_RHIZA_GC_GRACE_PERIOD: %w", err)
+		}
+		config.ObjStoreGCGracePeriod = d
+	}
+	if value := os.Getenv("CONDUCTOR_RHIZA_CHECKPOINT_RETAIN_COUNT"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return persistence.Config{}, fmt.Errorf("parse CONDUCTOR_RHIZA_CHECKPOINT_RETAIN_COUNT: %w", err)
+		}
+		config.CheckpointRetainCount = n
 	}
 	if config.ObjStoreEndpoint != "" && config.ObjStoreProvider == "" {
 		config.ObjStoreProvider = "s3"

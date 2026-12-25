@@ -105,7 +105,10 @@ func (s *Store) HeartbeatLease(ctx context.Context, id string, token int64, ttl 
 	}
 	n := time.Now().UTC()
 	x := ft(n.Add(ttl))
-	_, e := s.db.Mutate(ctx, fmt.Sprintf("heartbeat %s %d %s", id, token, ft(n)), stm(`UPDATE leases SET expires_at=?,updated_at=? WHERE lease_id=? AND fencing_token=? AND status='active' AND expires_at>?`, x, ft(n), id, token, ft(n)))
+	// Lease heartbeats are high-frequency and safely recoverable on timeout,
+	// so they opt into per-request async durability while durable state writes
+	// keep the cluster's before-ack default.
+	_, e := s.db.Mutate(persistence.WithAsyncWrite(ctx), fmt.Sprintf("heartbeat %s %d %s", id, token, ft(n)), stm(`UPDATE leases SET expires_at=?,updated_at=? WHERE lease_id=? AND fencing_token=? AND status='active' AND expires_at>?`, x, ft(n), id, token, ft(n)))
 	if e != nil {
 		return e
 	}

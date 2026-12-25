@@ -1,13 +1,13 @@
-# Kiri: Conductor / Rhiza v0.51.1 Embedded NoPVC
+# Kiri: Conductor / Rhiza v0.54.2 Embedded NoPVC
 
-Use a fresh, isolated namespace only. The v0.51.1 linux/arm64 and amd64 release
+Use a fresh, isolated namespace only. The v0.54.2 linux/arm64 and amd64 release
 is pinned in runtime.json at
-`sha256:243aa9c8c7dc5229e924fef6282c8b18b8edff70c9966bf1232ac06c8bf18c4d`. Operator and init share
+`sha256:4f4413f35b44b3ef6c4cff3fc3f1209ebfb2383c16372591abed7ffdca6ffecf`. Operator and init share
 that digest. The immutable runtime Secret pins top-level `WriterImage` to
 the exact Conductor OCI digest. No SQLSecret, SQL proxy or second listener.
 
-Require matching v0.51.1 `cluster-crd.yaml` and Go module for deployment. Verify the OCI index
-with `docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.51.1`.
+Require matching v0.54.2 `cluster-crd.yaml` and Go module for deployment. Verify the OCI index
+with `docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.54.2`.
 Static checks do not establish live HA or DR; historical results below retain their original versions.
 
 Conductor must use managedruntime.OpenFromEnvironment and wrap its own
@@ -20,7 +20,7 @@ Use a dedicated test environment with SelfSubjectAccessReview available
 to both accounts. The operator can create replacement clusters and anchor
 ConfigMaps; the managed host needs namespace-wide cluster/status access
 for generated target names. Service edit access can trigger irreversible
-source sealing. Automatic recovery is OFF.
+source sealing. Automatic recovery is A (`before-ack-v1` quorum-loss guard).
 
 Static checks (no cluster or image required):
 
@@ -57,14 +57,11 @@ credentials. This is not a cloud-provider contract suite or a durable backup.
   voter, with a 60-second injection deadline. It requires injection evidence,
   verifies a survivor, then checks old and new writes on the replacement.
   No kubectl deletion fallback. This tests one replica, not a node failure.
-- **dr** requests manual BeforeAck recovery by annotating the independent
-  conductor Service with the current source UID. It checks the same Service
-  UID switches to a new cluster UID at generation zero, matches the source
-  transition, verifies restored and fresh results on three target voters,
-  and requires explicit storage rejection on every old voter, with the
-  rejected execution IDs absent from the restored deployment.
-  A disconnected voter is not proof of rejection. This is not an automatic
-  recovery or production fencing test. The separate
+- **dr** verifies `automaticRecovery: "A"` guard arming on the independent
+  conductor Service (`rhiza.mrchypark.dev/embedded-guard-armed`), then triggers
+  quorum-loss auto-recovery and checks that the same Service UID switches to a
+  new cluster UID at generation zero, verifies restored and fresh results on
+  three target voters, and confirms stale writers are rejected. The separate
   scripts/kiri-dr.sh and dr/ fixtures remain reference-host SQL experiments.
 
 Exit 0 means the selected checks passed, 1 (or another tool error) is failure,

@@ -147,8 +147,12 @@ func (s *Store) migrate(ctx context.Context) error {
 	for _, q := range ddl {
 		ss = append(ss, st(q))
 	}
-	ss = append(ss, stm(`INSERT OR IGNORE INTO schema_metadata(id,identity) VALUES(1,?)`, schemaIdentity))
-	if _, err = s.db.Mutate(ctx, "initialize conductor schema", ss...); err != nil {
+	ss = append(ss, st(`INSERT OR IGNORE INTO schema_metadata(id,identity) VALUES(1,'`+schemaIdentity+`')`))
+	if err = s.db.Migrate(ctx, []persistence.Migration{{Version: 1, Name: schemaIdentity, Statements: ss}}); errors.Is(err, persistence.ErrMigrateUnsupported) {
+		if _, err = s.db.Mutate(ctx, "initialize conductor schema", ss...); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
 	}
 	rows, err = s.db.StartupQuery(ctx, `SELECT identity FROM schema_metadata WHERE id=1`)

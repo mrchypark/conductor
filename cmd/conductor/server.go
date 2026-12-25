@@ -53,6 +53,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			w.WriteHeader(http.StatusOK)
 			return
+		case "/v1/persistence/diagnostics":
+			if s.store == nil {
+				writeError(w, http.StatusServiceUnavailable, "store unavailable")
+				return
+			}
+			writeJSON(w, http.StatusOK, s.store.Persistence().Diagnostics())
+			return
 		}
 	}
 	if strings.HasSuffix(r.URL.Path, "/handlers/definition") {

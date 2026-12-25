@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mrchypark/conductor/internal/handlers"
@@ -192,12 +193,39 @@ type TokenExchanger interface {
 	ExchangeToken(ctx context.Context, subjectToken string) ([]byte, time.Time, error)
 }
 
+const cancelEphemeralTopic = "conductor.cancel"
+
 type Service struct {
 	check     *delegatedCheck
 	store     *storage.Store
 	registry  *handlers.Registry
 	exchanger TokenExchanger
 	hostProxy func(workspaceID, credentialRef, delegationToken string, expiresAt time.Time) handlers.HostConnectorFunc
+	activeMu  sync.Mutex
+	active    map[string]context.CancelFunc
+}
+
+func (s *Service) trackActive(id string, cancel context.CancelFunc) func() {
+	s.activeMu.Lock()
+	if s.active == nil {
+		s.active = make(map[string]context.CancelFunc)
+	}
+	s.active[id] = cancel
+	s.activeMu.Unlock()
+	return func() {
+		s.activeMu.Lock()
+		delete(s.active, id)
+		s.activeMu.Unlock()
+	}
+}
+
+func (s *Service) cancelActive(id string) {
+	s.activeMu.Lock()
+	cancel := s.active[id]
+	s.activeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // SetTokenExchanger configures the RFC 8693 delegation token exchanger.
@@ -448,6 +476,34 @@ func (s *Service) RunWorker(ctx context.Context, workerID string, poll, leaseTTL
 	if leaseTTL <= 0 {
 		leaseTTL = time.Minute
 	}
+	var notify <-chan uint64
+	if ch, cancelWatch, err := s.store.Persistence().WatchTables("executions", "retry_timers", "leases"); err == nil {
+		notify = ch
+		defer cancelWatch()
+	}
+	if cancelCh, unsubCancel, err := s.store.Persistence().EphemeralSubscribe(cancelEphemeralTopic); err == nil {
+		cancelDone := make(chan struct{})
+		go func() {
+			defer close(cancelDone)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case payload, ok := <-cancelCh:
+					if !ok {
+						return
+					}
+					if id := strings.TrimSpace(string(payload)); id != "" {
+						s.cancelActive(id)
+					}
+				}
+			}
+		}()
+		defer func() {
+			unsubCancel()
+			<-cancelDone
+		}()
+	}
 	for {
 		if err := s.store.RecoverExpiredLeases(ctx, time.Now().UTC()); err != nil {
 			if ctx.Err() != nil {
@@ -462,6 +518,16 @@ func (s *Service) RunWorker(ctx context.Context, workerID string, poll, leaseTTL
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(err, storage.ErrNotFound) && notify != nil {
+				ok, open := waitPollOrNotify(ctx, poll, notify)
+				if !open {
+					notify = nil
+				}
+				if !ok {
+					return ctx.Err()
+				}
+				continue
 			}
 			if !waitPoll(ctx, poll) {
 				return ctx.Err()
@@ -484,6 +550,19 @@ func waitPoll(ctx context.Context, poll time.Duration) bool {
 		return false
 	case <-t.C:
 		return true
+	}
+}
+
+func waitPollOrNotify(ctx context.Context, poll time.Duration, notify <-chan uint64) (cont bool, open bool) {
+	t := time.NewTimer(poll)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false, true
+	case _, ok := <-notify:
+		return true, ok
+	case <-t.C:
+		return true, true
 	}
 }
 
@@ -536,6 +615,8 @@ func (s *Service) executeClaim(ctx context.Context, request ExecutionRequest, le
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	untrack := s.trackActive(lease.ExecutionID, cancel)
+	defer untrack()
 	timeout := request.Timeout
 	if timeout <= 0 && handler.Manifest().DefaultTimeout > 0 {
 		timeout = time.Duration(handler.Manifest().DefaultTimeout) * time.Second
@@ -875,6 +956,8 @@ func (s *Service) cancelExecution(ctx context.Context, workspaceID, id string) (
 	if err := s.store.CancelExecution(ctx, id); err != nil {
 		return Execution{}, err
 	}
+	s.cancelActive(id)
+	_ = s.store.Persistence().EphemeralPublish(ctx, cancelEphemeralTopic, []byte(id))
 	return get()
 }
 

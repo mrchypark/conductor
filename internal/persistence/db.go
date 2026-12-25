@@ -22,10 +22,34 @@ type Config = rhiza.Config
 type Member = rhiza.Member
 type Statement = rhiza.SQLStatement
 type Receipt = rhiza.MutationReceipt
+type Migration = rhiza.Migration
+type ObjectStoreDurability = rhiza.ObjectStoreDurability
+type ObjectStoreStats = rhiza.ObjectStoreStats
+type SQLRetentionBarrierStatus = rhiza.SQLRetentionBarrierStatus
+type ReplicaConfig = rhiza.ReplicaConfig
+type ManagedReplicaConfig = rhiza.ManagedReplicaConfig
+type ReadReplica = rhiza.ReadReplica
 
 var (
-	ErrCommitUnknown  = rhiza.ErrCommitUnknown
-	ErrInvalidRequest = rhiza.ErrInvalidRequest
+	ErrCommitUnknown        = rhiza.ErrCommitUnknown
+	ErrInvalidRequest       = rhiza.ErrInvalidRequest
+	ErrWatchUnsupported     = errors.New("watch is not supported by this persistence backend")
+	ErrMigrateUnsupported   = errors.New("built-in migrate is not supported by this persistence backend")
+	ErrEphemeralUnsupported = errors.New("ephemeral pub/sub is not supported by this persistence backend")
+	ErrReturningUnsupported = errors.New("execute returning is not supported by this persistence backend")
+)
+
+// Per-request durability context helpers forwarded from Rhiza.
+var (
+	WithAsyncWrite        = rhiza.WithAsyncWrite
+	WithBeforeAckWrite    = rhiza.WithBeforeAckWrite
+	WithRequestDurability = rhiza.WithRequestDurability
+)
+
+// Read-only replica / learner constructors forwarded from Rhiza.
+var (
+	OpenReadReplica        = rhiza.OpenReadReplica
+	OpenManagedReadReplica = rhiza.OpenManagedReadReplica
 )
 
 type engine interface {
@@ -76,6 +100,16 @@ func OpenManaged(ctx context.Context) (*DB, error) {
 	}
 	var host managedHost = runtime.Host()
 	return &DB{db: host, close: runtime.Close, localReady: host.Ready}, nil
+}
+
+// OpenAppFromEnvironment opens either a direct or managed Rhiza App using
+// Rhiza's standard environment contract (RHIZA_APP_MODE / RHIZA_DB_PATH).
+func OpenAppFromEnvironment(ctx context.Context) (*DB, error) {
+	app, err := managedruntime.OpenAppFromEnvironment(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &DB{db: app, close: app.Close, localReady: app.Ready}, nil
 }
 
 func (d *DB) Close() error { return d.close() }
@@ -280,6 +314,173 @@ func requestID(operation string, statements []Statement) (string, error) {
 	}
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+type tableWatcher interface {
+	WatchTip() (<-chan uint64, func(), error)
+	WatchTables(tables ...string) (<-chan uint64, func(), error)
+}
+
+type migrator interface {
+	Migrate(context.Context, []rhiza.Migration) error
+}
+
+type ephemeralBus interface {
+	EphemeralPublish(context.Context, string, []byte) error
+	EphemeralSubscribe(string) (<-chan []byte, func(), error)
+	EphemeralDrops() uint64
+}
+
+var (
+	_ tableWatcher = (*rhiza.DB)(nil)
+	_ tableWatcher = (*managedsql.Host)(nil)
+	_ migrator     = (*rhiza.DB)(nil)
+	_ migrator     = (*managedsql.Host)(nil)
+	_ ephemeralBus = (*rhiza.DB)(nil)
+	_ ephemeralBus = (*managedsql.Host)(nil)
+)
+
+// Migrate runs Rhiza's built-in ordered, checksum-verified schema migrations.
+// Returns ErrMigrateUnsupported on remoteSQL backends.
+func (d *DB) Migrate(ctx context.Context, migrations []Migration) error {
+	m, ok := d.db.(migrator)
+	if !ok {
+		return ErrMigrateUnsupported
+	}
+	if _, embedded := d.db.(*rhiza.DB); embedded {
+		return m.Migrate(ctx, migrations)
+	}
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+	}
+	for {
+		err := m.Migrate(ctx, migrations)
+		if err == nil {
+			return nil
+		}
+		var refused *managedsql.SQLNotSubmittedError
+		if errors.As(err, &refused) && refused.Stage == managedsql.SQLStageAdmission &&
+			!refused.RecoveryRequired && transientAdmission(refused.Cause) {
+			select {
+			case <-ctx.Done():
+				return errors.Join(ctx.Err(), err)
+			case <-time.After(200 * time.Millisecond):
+				continue
+			}
+		}
+		if !transientAdmission(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// EphemeralPublish broadcasts a best-effort, non-replicated message over QUIC
+// to local subscribers and active cluster peers without consensus or disk I/O.
+func (d *DB) EphemeralPublish(ctx context.Context, topic string, payload []byte) error {
+	bus, ok := d.db.(ephemeralBus)
+	if !ok {
+		return ErrEphemeralUnsupported
+	}
+	return bus.EphemeralPublish(ctx, topic, payload)
+}
+
+// EphemeralSubscribe subscribes to best-effort ephemeral messages on topic.
+func (d *DB) EphemeralSubscribe(topic string) (<-chan []byte, func(), error) {
+	bus, ok := d.db.(ephemeralBus)
+	if !ok {
+		return nil, func() {}, ErrEphemeralUnsupported
+	}
+	return bus.EphemeralSubscribe(topic)
+}
+
+// EphemeralDrops reports ephemeral messages dropped due to full subscriber buffers.
+func (d *DB) EphemeralDrops() uint64 {
+	bus, ok := d.db.(ephemeralBus)
+	if !ok {
+		return 0
+	}
+	return bus.EphemeralDrops()
+}
+
+// ExecuteReturning executes a single replicated mutation and returns its bounded
+// rows when backed by an embedded *rhiza.DB. Managed/remote backends return
+// ErrReturningUnsupported.
+func (d *DB) ExecuteReturning(ctx context.Context, operation, sql string, args ...any) (rhiza.ExecuteResponse, error) {
+	embedded, ok := d.db.(*rhiza.DB)
+	if !ok {
+		return rhiza.ExecuteResponse{}, ErrReturningUnsupported
+	}
+	if operation == "" || sql == "" {
+		return rhiza.ExecuteResponse{}, errors.New("mutation operation and SQL are required")
+	}
+	id, err := requestID(operation, []Statement{{SQL: sql, Args: args}})
+	if err != nil {
+		return rhiza.ExecuteResponse{}, err
+	}
+	req := rhiza.ExecuteRequest{RequestID: id, SQL: sql, Args: args}
+	if err := rhiza.ValidateExecuteRequest(req); err != nil {
+		return rhiza.ExecuteResponse{}, err
+	}
+	return embedded.ExecuteReturning(ctx, req)
+}
+
+// Diagnostics exposes local non-consensus observability snapshots from Rhiza.
+type Diagnostics struct {
+	Backend             string                     `json:"backend"`
+	EphemeralDrops      uint64                     `json:"ephemeral_drops"`
+	ObjectStoreStats    *ObjectStoreStats          `json:"object_store_stats,omitempty"`
+	SQLRetentionBarrier *SQLRetentionBarrierStatus `json:"sql_retention_barriers,omitempty"`
+}
+
+// Diagnostics returns local observability counters for the active persistence backend.
+func (d *DB) Diagnostics() Diagnostics {
+	out := Diagnostics{
+		EphemeralDrops: d.EphemeralDrops(),
+	}
+	switch backend := d.db.(type) {
+	case *rhiza.DB:
+		out.Backend = "embedded"
+		if stats, ok := backend.ObjectStoreStats(); ok {
+			out.ObjectStoreStats = &stats
+		}
+		barriers := backend.SQLRetentionBarriers()
+		out.SQLRetentionBarrier = &barriers
+	case managedHost:
+		out.Backend = "managed"
+	case *remoteSQL:
+		out.Backend = "remote"
+	default:
+		out.Backend = "app"
+	}
+	return out
+}
+
+// WatchTip returns a zero-consensus local apply notification channel when
+// backed by embedded or managed Rhiza. Remote SQL returns ErrWatchUnsupported.
+func (d *DB) WatchTip() (<-chan uint64, func(), error) {
+	w, ok := d.db.(tableWatcher)
+	if !ok {
+		return nil, func() {}, ErrWatchUnsupported
+	}
+	return w.WatchTip()
+}
+
+// WatchTables returns a zero-consensus coalescing channel that fires whenever
+// a committed batch modifies any of the named tables (case-insensitive) or a
+// checkpoint restore advances the tip.
+func (d *DB) WatchTables(tables ...string) (<-chan uint64, func(), error) {
+	w, ok := d.db.(tableWatcher)
+	if !ok {
+		return nil, func() {}, ErrWatchUnsupported
+	}
+	return w.WatchTables(tables...)
 }
 
 type guardProber interface {

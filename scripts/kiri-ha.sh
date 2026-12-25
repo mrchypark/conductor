@@ -65,7 +65,7 @@ forward() {
     cat "$tmp/pf"; exit 1
 }
 http() { curl --noproxy '*' --max-time 90 --fail-with-body -sS "$@"; }
-# v0.51.1 multi-platform release; use the same digest for operator and init.
+# v0.54.2 multi-platform release; use the same digest for operator and init.
 rhiza=$(jq -er ".InitImage" "$dir/runtime.json")
 source_uid=
 render() { sed "s/NS_ID/$ns/g;s|IMAGE_REF|$image|g;s|RHIZA_IMAGE|$rhiza|g;s/SOURCE_UID/$source_uid/g" "$dir/$1.yaml"; }
@@ -172,8 +172,36 @@ if [ "${KIRI_CHECK:-ha}" = baseline ]; then exit 0; fi
 # Recovery is an independent run; never treat object presence as restore proof.
 if [ "${KIRI_CHECK:-ha}" = dr ]; then
     test -n "$service_uid"
-    kc annotate service conductor rhiza.mrchypark.dev/recover-source-uid="$source_uid"
-    for _ in $(seq 1 120); do
+    armed=""
+    for _ in $(seq 1 60); do
+        armed=$(kc get svc conductor -o jsonpath='{.metadata.annotations.rhiza\.mrchypark\.dev/embedded-guard-armed}' 2>/dev/null || true)
+        if [ -n "$armed" ]; then break; fi
+        sleep 2
+    done
+    if [ -z "$armed" ]; then
+        echo 'BLOCKED: embedded guard did not arm on Service conductor' >&2
+        exit 2
+    fi
+    echo "Service armed: $armed"
+    # Verify automaticRecovery: "A" transitions when quorum is lost.
+    # Delete 2 of 3 voters repeatedly across failureGraceSeconds so the operator
+    # observes sustained quorum loss and triggers automatic guarded cutover.
+    grace=$(jq -er '.Policy.failureGraceSeconds' "$tmp/runtime.json")
+    dep=$(kc get deployment -l "$selector" -o jsonpath='{.items[0].metadata.name}')
+    kc patch deployment "$dep" --type=merge -p '{"spec":{"replicas":0}}' >/dev/null 2>&1 || true
+    deadline=$(( $(date +%s) + grace + 30 ))
+    target=$source_uid
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        for p in $(kc get pods -l "$selector" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+            kc delete pod "$p" --grace-period=0 --force --wait=false >/dev/null 2>&1 || true
+        done
+        target=$(kc get svc conductor -o json | jq -er --arg svc "$service_uid" '
+            select(.metadata.uid==$svc and .spec.selector["rhiza.mrchypark.dev/generation"]=="0")
+            | .spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(length>0)')
+        if [ "$target" != "$source_uid" ]; then break; fi
+        sleep 2
+    done
+    for _ in $(seq 1 90); do
         target=$(kc get svc conductor -o json | jq -er --arg svc "$service_uid" '
             select(.metadata.uid==$svc and .spec.selector["rhiza.mrchypark.dev/generation"]=="0")
             | .spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(length>0)')
@@ -185,7 +213,7 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
         exit 2
     fi
     kc get rhizacluster conductor -o json | jq -e --arg svc "$service_uid" --arg target "$target" '
-        .status.authority.transition | select(.manual and .serviceUID==$svc and .targetClusterUID==$target)
+        .status.authority.transition | select(.serviceUID==$svc and .targetClusterUID==$target)
         | {operationID,targetClusterUID}'
     target_selector="rhiza.mrchypark.dev/cluster-uid=$target,rhiza.mrchypark.dev/generation=0"
     kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "rhiza.mrchypark.dev/cluster-uid=$target" --timeout=240s

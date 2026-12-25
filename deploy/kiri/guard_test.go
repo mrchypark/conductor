@@ -16,7 +16,7 @@ func TestReferenceHostGuard(t *testing.T) { checkGuard(t, "dr/", "source.yaml", 
 
 func checkGuard(t *testing.T, dir, clusterFile string, embedded bool) {
 	writer := "example.invalid/conductor@sha256:" + strings.Repeat("a", 64)
-	initImage := "ghcr.io/mrchypark/rhiza-operator@sha256:243aa9c8c7dc5229e924fef6282c8b18b8edff70c9966bf1232ac06c8bf18c4d"
+	initImage := "ghcr.io/mrchypark/rhiza-operator@sha256:4f4413f35b44b3ef6c4cff3fc3f1209ebfb2383c16372591abed7ffdca6ffecf"
 	if !embedded {
 		writer = initImage
 	}
@@ -62,7 +62,11 @@ func checkGuard(t *testing.T, dir, clusterFile string, embedded bool) {
 	if err = json.Unmarshal(b, &cluster); err != nil {
 		t.Fatal(err)
 	}
-	if cluster.Spec.AutomaticRecovery != "OFF" || cluster.Spec.ApplicationProtocol != profile.ApplicationProtocol {
+	expectedAuto := "OFF"
+	if embedded {
+		expectedAuto = "A"
+	}
+	if cluster.Spec.AutomaticRecovery != expectedAuto || cluster.Spec.ApplicationProtocol != profile.ApplicationProtocol {
 		t.Fatal("cluster profile mismatch")
 	}
 	containers := cluster.Spec.Workload.PodTemplate.Spec.Containers

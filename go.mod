@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/amp-labs/connectors v0.0.0-20261219015244-74bf22d2a4d2
 	github.com/mrchypark/gowid-go-sdk v0.1.0
-	github.com/mrchypark/rhiza v0.51.1
+	github.com/mrchypark/rhiza v0.54.2
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/tetratelabs/wazero v1.12.0
@@ -102,7 +102,7 @@ require (
 	github.com/minio/md5-simd v1.1.2 // indirect
 	github.com/minio/minio-go/v7 v7.4.1 // indirect
 	github.com/mitchellh/hashstructure v1.1.0 // indirect
-	github.com/mrchypark/latticedb-go v0.17.2 // indirect
+	github.com/mrchypark/latticedb-go v0.18.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f // indirect
 	github.com/ncruces/go-sqlite3 v0.39.0 // indirect
