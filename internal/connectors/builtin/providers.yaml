@@ -1,0 +1,299 @@
+# Cleanroom MIT declarative provider catalog for Conductor.
+# Supplements amp-labs/connectors with high-value AI, DevOps, messaging, and Korean SaaS APIs.
+providers:
+  openai:
+    display_name: OpenAI
+    categories: [ai]
+    base_url: https://api.openai.com/v1
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /models
+    credentials:
+      api_key:
+        required: true
+        pattern: "^sk-[A-Za-z0-9_\\-]{20,}$"
+        description: OpenAI API key
+
+  gemini:
+    display_name: Google Gemini
+    categories: [ai]
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    auth_type: apiKey
+    api_key_header: x-goog-api-key
+    verification:
+      method: GET
+      endpoint: /models
+    credentials:
+      api_key:
+        required: true
+        description: Google AI Studio API key
+
+  mistral:
+    display_name: Mistral AI
+    categories: [ai]
+    base_url: https://api.mistral.ai/v1
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /models
+    credentials:
+      api_key:
+        required: true
+        description: Mistral API key
+
+  cohere:
+    display_name: Cohere
+    categories: [ai]
+    base_url: https://api.cohere.com/v2
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /models
+    credentials:
+      api_key:
+        required: true
+        description: Cohere API key
+
+  perplexity:
+    display_name: Perplexity
+    categories: [ai]
+    base_url: https://api.perplexity.ai
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    credentials:
+      api_key:
+        required: true
+        pattern: "^pplx-[A-Za-z0-9]{20,}$"
+        description: Perplexity API key
+
+  supabase:
+    display_name: Supabase Management
+    categories: [database, cloud]
+    base_url: https://api.supabase.com/v1
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /projects
+    credentials:
+      api_key:
+        required: true
+        description: Supabase personal access token
+
+  vercel:
+    display_name: Vercel
+    categories: [cloud, devops]
+    base_url: https://api.vercel.com
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /v2/user
+    credentials:
+      api_key:
+        required: true
+        description: Vercel API token
+
+  cloudflare:
+    display_name: Cloudflare
+    categories: [cloud, devops]
+    base_url: https://api.cloudflare.com/client/v4
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /user/tokens/verify
+    credentials:
+      api_key:
+        required: true
+        description: Cloudflare scoped API token
+
+  datadog:
+    display_name: Datadog
+    categories: [observability]
+    base_url: https://api.datadoghq.com/api
+    auth_type: apiKey
+    api_key_header: DD-API-KEY
+    verification:
+      method: GET
+      endpoint: /v1/validate
+    credentials:
+      api_key:
+        required: true
+        description: Datadog API key
+
+  sentry:
+    display_name: Sentry
+    categories: [observability]
+    base_url: https://sentry.io/api/0
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /organizations/
+    credentials:
+      api_key:
+        required: true
+        description: Sentry auth token
+
+  posthog:
+    display_name: PostHog
+    categories: [analytics]
+    base_url: https://us.posthog.com/api
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /users/@me/
+    credentials:
+      api_key:
+        required: true
+        description: PostHog personal API key
+
+  resend:
+    display_name: Resend
+    categories: [email]
+    base_url: https://api.resend.com
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /domains
+    credentials:
+      api_key:
+        required: true
+        pattern: "^re_[A-Za-z0-9_]{16,}$"
+        description: Resend API key
+
+  sendgrid:
+    display_name: SendGrid
+    categories: [email]
+    base_url: https://api.sendgrid.com/v3
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /user/profile
+    credentials:
+      api_key:
+        required: true
+        pattern: "^SG\\.[A-Za-z0-9_\\-\\.]{20,}$"
+        description: SendGrid API key
+
+  twilio:
+    display_name: Twilio
+    categories: [messaging]
+    base_url: https://api.twilio.com/2010-04-01
+    auth_type: basic
+    verification:
+      method: GET
+      endpoint: /Accounts.json
+    credentials:
+      username:
+        required: true
+        description: Twilio Account SID
+      password:
+        required: true
+        description: Twilio Auth Token
+
+  telegram:
+    display_name: Telegram Bot API
+    categories: [messaging]
+    base_url: https://api.telegram.org
+    auth_type: apiKey
+    api_key_header: X-Telegram-Bot-Token
+    credentials:
+      api_key:
+        required: true
+        description: Telegram Bot token
+
+  sendbird:
+    display_name: Sendbird
+    categories: [messaging]
+    base_url: https://api-${app_id}.sendbird.com/v3
+    auth_type: apiKey
+    api_key_header: Api-Token
+    verification:
+      method: GET
+      endpoint: /applications/info
+    credentials:
+      api_key:
+        required: true
+        description: Sendbird master or secondary API token
+
+  kakao:
+    display_name: Kakao
+    categories: [korea, messaging]
+    base_url: https://kapi.kakao.com
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /v1/user/access_token_info
+    credentials:
+      api_key:
+        required: true
+        description: Kakao OAuth access token or KakaoAK key
+
+  naver:
+    display_name: Naver OpenAPI
+    categories: [korea, search]
+    base_url: https://openapi.naver.com
+    auth_type: apiKey
+    api_key_header: X-Naver-Client-Secret
+    credentials:
+      api_key:
+        required: true
+        description: Naver Client Secret
+
+  tosspayments:
+    display_name: Toss Payments
+    categories: [korea, payments]
+    base_url: https://api.tosspayments.com/v1
+    auth_type: basic
+    credentials:
+      username:
+        required: true
+        description: Toss Payments secret key (used as Basic auth username with empty password)
+
+  cafe24:
+    display_name: Cafe24
+    categories: [korea, commerce]
+    base_url: https://${mall_id}.cafe24api.com/api/v2
+    auth_type: apiKey
+    api_key_header: Authorization
+    api_key_prefix: "Bearer "
+    verification:
+      method: GET
+      endpoint: /admin/store
+    credentials:
+      api_key:
+        required: true
+        description: Cafe24 OAuth access token
+
+  aligo:
+    display_name: Aligo SMS
+    categories: [korea, messaging]
+    base_url: https://apis.aligo.in
+    auth_type: apiKey
+    api_key_header: X-Aligo-Key
+    credentials:
+      api_key:
+        required: true
+        description: Aligo API key

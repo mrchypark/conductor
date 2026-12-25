@@ -9,7 +9,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 COPY cmd/ cmd/
 COPY internal/ internal/
 # Rhiza v0.54.2 is pure Go; no CGO or native runtime libraries are needed.
-# Pass GO_TAGS=s3, GO_TAGS=gcs, or GO_TAGS=azure to enable an object-store backend.
+# Pass GO_TAGS to opt in to object-store backends (s3, gcs, azure) or Bento
+# protocol connectors (bento, bento_sql, bento_redis, bento_kafka, bento_nats,
+# bento_amqp, bento_mongodb, bento_sftp, bento_elasticsearch).
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build \

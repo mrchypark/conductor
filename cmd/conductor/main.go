@@ -19,6 +19,7 @@ import (
 	"github.com/amp-labs/connectors/providers"
 	"github.com/mrchypark/conductor/internal/callbacks"
 	ampconnectors "github.com/mrchypark/conductor/internal/connectors"
+	"github.com/mrchypark/conductor/internal/connectors/bento"
 	"github.com/mrchypark/conductor/internal/executions"
 	"github.com/mrchypark/conductor/internal/handlers"
 	"github.com/mrchypark/conductor/internal/persistence"
@@ -199,6 +200,9 @@ func run(addr, dsn string) (err error) {
 		return err
 	}
 	if err := registry.Register(echo); err != nil {
+		return err
+	}
+	if err := bento.RegisterHandlers(registry); err != nil {
 		return err
 	}
 	if err := loadStarlarkHandlers(startup, store, registry); err != nil {
