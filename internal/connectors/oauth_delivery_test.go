@@ -59,7 +59,7 @@ func TestOAuthDeliveryFeedsExistingGenericRawRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := rawRequest(context.Background(), conn, invokeInput{Method: http.MethodGet, Path: "/user"})
+	result, err := rawRequest(context.Background(), conn, nil, invokeInput{Method: http.MethodGet, Path: "/user"})
 	if err != nil {
 		t.Fatal(err)
 	}

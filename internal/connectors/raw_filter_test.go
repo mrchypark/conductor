@@ -45,7 +45,7 @@ func TestDispatchReadRawFilter(t *testing.T) {
 	} {
 		t.Run(string(tc.provider)+"/"+tc.value, func(t *testing.T) {
 			r := &filterReader{provider: tc.provider}
-			_, err := dispatchConnector(t.Context(), r, "read", invokeInput{Filter: tc.value})
+			_, err := dispatchConnector(t.Context(), r, nil, "read", invokeInput{Filter: tc.value})
 			if tc.reject {
 				if err == nil || r.read != nil {
 					t.Fatal("invalid filter must stop the read")

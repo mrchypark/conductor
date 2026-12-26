@@ -224,7 +224,8 @@ func run(addr, dsn string) (err error) {
 		return err
 	}
 
-	connectorHandler, err := catalog.NewInvokeHandlerScoped("2", nil, nil)
+	ssrfClient := ampconnectors.NewSSRFSafeHTTPClient(nil, allowInsecureCustom)
+	connectorHandler, err := catalog.NewInvokeHandlerScoped("2", ssrfClient, nil)
 	if err != nil {
 		return err
 	}
@@ -263,7 +264,6 @@ func run(addr, dsn string) (err error) {
 		}
 		service.SetTokenExchanger(goauthyClient)
 	}
-	ssrfClient := ampconnectors.NewSSRFSafeHTTPClient(nil, allowInsecureCustom)
 	service.SetHostProxy(func(workspaceID, credentialRef, delegationToken string, expiresAt time.Time) handlers.HostConnectorFunc {
 		return func(callCtx context.Context, callInput json.RawMessage) (json.RawMessage, error) {
 			return catalog.ExecuteProxyCall(callCtx, workspaceID, credentialRef, delegationToken, expiresAt, goauthyClient, ssrfClient, callInput)

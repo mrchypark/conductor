@@ -3,11 +3,15 @@ package connectors
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -169,5 +173,211 @@ func TestBusinessConnectorProviderErrorsUseExecutionRetryPolicy(t *testing.T) {
 				t.Fatalf("unexpected provider error: %+v", execution.Error)
 			}
 		})
+	}
+}
+
+func TestRawHeadersValidationAndForwarding(t *testing.T) {
+	catalog, err := LoadCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("X-Custom-Trace") != "trace-123" {
+			t.Fatalf("missing custom header, got %q", r.Header.Get("X-Custom-Trace"))
+		}
+		if r.Header.Get("DD-API-KEY") != "secret-dd" {
+			t.Fatalf("missing provider auth header, got %q", r.Header.Get("DD-API-KEY"))
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewBufferString(`{"ok":true}`))}, nil
+	})}
+	handler, err := catalog.NewInvokeHandlerScoped("2", client, func(context.Context, string, string, string, int64) (Credentials, error) {
+		return Credentials{APIKey: "secret-dd"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := handler.Execute(context.Background(), handlers.Request{
+		OperationKey: "raw",
+		Input:        json.RawMessage(`{"provider":"datadog","operation":"raw","method":"GET","path":"/v1/validate","headers":{"X-Custom-Trace":"trace-123"}}`),
+	})
+	if err != nil || string(res.Output) != `{"ok":true}` {
+		t.Fatalf("safe header call failed: res=%s err=%v", res.Output, err)
+	}
+
+	for _, badHeader := range []string{"Authorization", "Host", "Cookie", "X-Forwarded-For", "DD-API-KEY"} {
+		payload, _ := json.Marshal(map[string]any{
+			"provider":  "datadog",
+			"operation": "raw",
+			"method":    "GET",
+			"path":      "/v1/validate",
+			"headers":   map[string]string{badHeader: "evil"},
+		})
+		_, err := handler.Execute(context.Background(), handlers.Request{OperationKey: "raw", Input: payload})
+		var hErr *handlers.Error
+		if !errors.As(err, &hErr) || hErr.Class != "invalid_input" {
+			t.Fatalf("expected invalid_input for forbidden header %q, got %v", badHeader, err)
+		}
+	}
+}
+
+func TestRawFormMultipartAndNonJSONResponses(t *testing.T) {
+	catalog, err := LoadCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdfBytes := []byte{0x25, 0x50, 0x44, 0x46, 0x00, 0xff}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1/form":
+			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+				t.Fatalf("unexpected form Content-Type %q", r.Header.Get("Content-Type"))
+			}
+			raw, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(raw), "a=1") || !strings.Contains(string(raw), "b=two") {
+				t.Fatalf("unexpected form body %q", raw)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/csv; charset=utf-8"}},
+				Body:       io.NopCloser(strings.NewReader("id,name\n1,alice\n")),
+			}, nil
+		case "/v1/upload":
+			mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mediaType != "multipart/form-data" {
+				t.Fatalf("unexpected multipart Content-Type %q", r.Header.Get("Content-Type"))
+			}
+			mr := multipart.NewReader(r.Body, params["boundary"])
+			var gotPurpose, gotFilename string
+			var gotFile []byte
+			for {
+				p, err := mr.NextPart()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, _ := io.ReadAll(p)
+				if p.FormName() == "purpose" {
+					gotPurpose = string(b)
+				} else if p.FormName() == "file" {
+					gotFilename = p.FileName()
+					gotFile = b
+				}
+			}
+			if gotPurpose != "assistants" || gotFilename != "doc.pdf" || !bytes.Equal(gotFile, pdfBytes) {
+				t.Fatalf("unexpected multipart payload: purpose=%q file=%q len=%d", gotPurpose, gotFilename, len(gotFile))
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/pdf"}},
+				Body:       io.NopCloser(bytes.NewReader(pdfBytes)),
+			}, nil
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+			return nil, nil
+		}
+	})}
+	handler, err := catalog.NewInvokeHandlerScoped("2", client, func(context.Context, string, string, string, int64) (Credentials, error) {
+		return Credentials{APIKey: "sk-test1234567890123456"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Form request + text/csv response
+	formRes, err := handler.Execute(context.Background(), handlers.Request{
+		OperationKey: "raw",
+		Input:        json.RawMessage(`{"provider":"openai","operation":"raw","method":"POST","path":"/form","form":{"a":"1","b":"two"}}`),
+	})
+	if err != nil {
+		t.Fatalf("form call failed: %v", err)
+	}
+	var csvEnv map[string]any
+	if err := json.Unmarshal(formRes.Output, &csvEnv); err != nil {
+		t.Fatalf("unmarshal csv envelope: %v", err)
+	}
+	if csvEnv["body_text"] != "id,name\n1,alice\n" {
+		t.Fatalf("unexpected csv envelope: %+v", csvEnv)
+	}
+
+	// 2. Multipart upload + binary PDF response
+	mpInput, _ := json.Marshal(map[string]any{
+		"provider":  "openai",
+		"operation": "raw",
+		"method":    "POST",
+		"path":      "/upload",
+		"multipart": []map[string]any{
+			{"field": "purpose", "value": "assistants"},
+			{"field": "file", "filename": "doc.pdf", "content_type": "application/pdf", "base64": base64.StdEncoding.EncodeToString(pdfBytes)},
+		},
+	})
+	mpRes, err := handler.Execute(context.Background(), handlers.Request{
+		OperationKey: "raw",
+		Input:        mpInput,
+	})
+	if err != nil {
+		t.Fatalf("multipart call failed: %v", err)
+	}
+	var pdfEnv map[string]any
+	if err := json.Unmarshal(mpRes.Output, &pdfEnv); err != nil {
+		t.Fatalf("unmarshal pdf envelope: %v", err)
+	}
+	if pdfEnv["body_base64"] != base64.StdEncoding.EncodeToString(pdfBytes) {
+		t.Fatalf("unexpected pdf envelope: %+v", pdfEnv)
+	}
+
+	// 3. Mutually exclusive body sources rejected
+	_, err = handler.Execute(context.Background(), handlers.Request{
+		OperationKey: "raw",
+		Input:        json.RawMessage(`{"provider":"openai","operation":"raw","method":"POST","path":"/form","body":{"a":1},"form":{"a":"1"}}`),
+	})
+	var hErr *handlers.Error
+	if !errors.As(err, &hErr) || hErr.Class != "invalid_input" {
+		t.Fatalf("expected invalid_input for dual body sources, got %v", err)
+	}
+}
+
+func TestInvokeHandlerRoutesCredentialRefThroughHostProxy(t *testing.T) {
+	catalog, err := LoadCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := catalog.NewInvokeHandlerScoped("2", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Without host proxy in context, CredentialRef must fail with goauthy_misconfigured.
+	_, err = handler.Execute(context.Background(), handlers.Request{
+		OperationKey:  "raw",
+		CredentialRef: "grant-123",
+		Input:         json.RawMessage(`{"provider":"openai","operation":"raw","method":"GET","path":"/models"}`),
+	})
+	var hErr *handlers.Error
+	if !errors.As(err, &hErr) || hErr.Class != "goauthy_misconfigured" {
+		t.Fatalf("expected goauthy_misconfigured without host proxy, got %v", err)
+	}
+
+	// With host proxy attached, CredentialRef routes directly through it.
+	var proxyCalled bool
+	ctx := handlers.WithHostConnector(context.Background(), func(_ context.Context, callInput json.RawMessage) (json.RawMessage, error) {
+		proxyCalled = true
+		var got invokeInput
+		if err := json.Unmarshal(callInput, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Provider != "openai" || got.Operation != "raw" || got.Path != "/models" {
+			t.Fatalf("unexpected forwarded callInput: %+v", got)
+		}
+		return json.RawMessage(`{"data":["gpt-4o"]}`), nil
+	})
+	res, err := handler.Execute(ctx, handlers.Request{
+		OperationKey:  "raw",
+		CredentialRef: "grant-123",
+		Input:         json.RawMessage(`{"provider":"openai","operation":"raw","method":"GET","path":"/models"}`),
+	})
+	if err != nil || !proxyCalled || string(res.Output) != `{"data":["gpt-4o"]}` {
+		t.Fatalf("unexpected host proxy invoke result: called=%v res=%s err=%v", proxyCalled, res.Output, err)
 	}
 }
