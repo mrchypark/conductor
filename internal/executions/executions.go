@@ -196,35 +196,49 @@ type TokenExchanger interface {
 const cancelEphemeralTopic = "conductor.cancel"
 
 type Service struct {
-	check     *delegatedCheck
-	store     *storage.Store
-	registry  *handlers.Registry
-	exchanger TokenExchanger
-	hostProxy func(workspaceID, credentialRef, delegationToken string, expiresAt time.Time) handlers.HostConnectorFunc
-	activeMu  sync.Mutex
-	active    map[string]context.CancelFunc
+	check        *delegatedCheck
+	store        *storage.Store
+	registry     *handlers.Registry
+	exchanger    TokenExchanger
+	hostProxy    func(workspaceID, credentialRef, delegationToken string, expiresAt time.Time) handlers.HostConnectorFunc
+	activeMu     sync.Mutex
+	nextActiveID uint64
+	active       map[string]map[uint64]context.CancelFunc
 }
 
 func (s *Service) trackActive(id string, cancel context.CancelFunc) func() {
 	s.activeMu.Lock()
 	if s.active == nil {
-		s.active = make(map[string]context.CancelFunc)
+		s.active = make(map[string]map[uint64]context.CancelFunc)
 	}
-	s.active[id] = cancel
+	s.nextActiveID++
+	token := s.nextActiveID
+	if s.active[id] == nil {
+		s.active[id] = make(map[uint64]context.CancelFunc)
+	}
+	s.active[id][token] = cancel
 	s.activeMu.Unlock()
 	return func() {
 		s.activeMu.Lock()
-		delete(s.active, id)
+		if entries := s.active[id]; entries != nil {
+			delete(entries, token)
+			if len(entries) == 0 {
+				delete(s.active, id)
+			}
+		}
 		s.activeMu.Unlock()
 	}
 }
 
 func (s *Service) cancelActive(id string) {
 	s.activeMu.Lock()
-	cancel := s.active[id]
+	var cancels []context.CancelFunc
+	for _, fn := range s.active[id] {
+		cancels = append(cancels, fn)
+	}
 	s.activeMu.Unlock()
-	if cancel != nil {
-		cancel()
+	for _, fn := range cancels {
+		fn()
 	}
 }
 
@@ -482,12 +496,13 @@ func (s *Service) RunWorker(ctx context.Context, workerID string, poll, leaseTTL
 		defer cancelWatch()
 	}
 	if cancelCh, unsubCancel, err := s.store.Persistence().EphemeralSubscribe(cancelEphemeralTopic); err == nil {
+		subCtx, stopSub := context.WithCancel(ctx)
 		cancelDone := make(chan struct{})
 		go func() {
 			defer close(cancelDone)
 			for {
 				select {
-				case <-ctx.Done():
+				case <-subCtx.Done():
 					return
 				case payload, ok := <-cancelCh:
 					if !ok {
@@ -500,6 +515,7 @@ func (s *Service) RunWorker(ctx context.Context, workerID string, poll, leaseTTL
 			}
 		}()
 		defer func() {
+			stopSub()
 			unsubCancel()
 			<-cancelDone
 		}()
@@ -566,7 +582,7 @@ func waitPollOrNotify(ctx context.Context, poll time.Duration, notify <-chan uin
 	}
 }
 
-func (s *Service) startLeaseHeartbeat(ctx context.Context, lease storage.LeaseRecord, leaseTTL time.Duration) func() {
+func (s *Service) startLeaseHeartbeat(ctx context.Context, lease storage.LeaseRecord, leaseTTL time.Duration, onLost context.CancelFunc) func() {
 	if leaseTTL < 30*time.Millisecond {
 		return func() {}
 	}
@@ -586,6 +602,9 @@ func (s *Service) startLeaseHeartbeat(ctx context.Context, lease storage.LeaseRe
 				return
 			case <-ticker.C:
 				if err := s.store.HeartbeatLease(hbCtx, lease.ID, lease.FencingToken, leaseTTL); err != nil {
+					if hbCtx.Err() == nil && onLost != nil {
+						onLost()
+					}
 					return
 				}
 			}
@@ -602,7 +621,11 @@ func fromRecord(r storage.ExecutionRequestRecord) ExecutionRequest {
 }
 
 func (s *Service) executeClaim(ctx context.Context, request ExecutionRequest, lease storage.LeaseRecord, leaseTTL time.Duration) error {
-	stopHB := s.startLeaseHeartbeat(ctx, lease, leaseTTL)
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+	untrack := s.trackActive(lease.ExecutionID, cancelCall)
+	defer untrack()
+	stopHB := s.startLeaseHeartbeat(ctx, lease, leaseTTL, cancelCall)
 	defer stopHB()
 	handler, err := s.registry.ResolveScoped(request.WorkspaceID, request.HandlerKey, request.HandlerVersion)
 	if err != nil {
@@ -613,17 +636,14 @@ func (s *Service) executeClaim(ctx context.Context, request ExecutionRequest, le
 		_, finishErr := s.finishLease(ctx, lease, lease.ExecutionID, nil, &handlers.Error{Class: "validation_failed", Message: err.Error()}, lease.AttemptNumber)
 		return finishErr
 	}
-	callCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	untrack := s.trackActive(lease.ExecutionID, cancel)
-	defer untrack()
 	timeout := request.Timeout
 	if timeout <= 0 && handler.Manifest().DefaultTimeout > 0 {
 		timeout = time.Duration(handler.Manifest().DefaultTimeout) * time.Second
 	}
 	if timeout > 0 {
-		callCtx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
+		timeoutCtx, cancelTimeout := context.WithTimeout(callCtx, timeout)
+		callCtx = timeoutCtx
+		defer cancelTimeout()
 	}
 	if !request.DeadlineAt.IsZero() {
 		if !time.Now().Before(request.DeadlineAt) {
@@ -739,7 +759,12 @@ func (s *Service) SubmitAndExecute(ctx context.Context, request ExecutionRequest
 		}
 		return s.waitForTerminal(ctx, executionID)
 	}
-	stopHB := s.startLeaseHeartbeat(ctx, lease, leaseTTL)
+	activeCtx, activeCancel := context.WithCancel(ctx)
+	defer activeCancel()
+	unregisterActive := s.trackActive(executionID, activeCancel)
+	defer unregisterActive()
+
+	stopHB := s.startLeaseHeartbeat(ctx, lease, leaseTTL, activeCancel)
 	defer stopHB()
 
 	if resolveErr != nil {
@@ -754,10 +779,10 @@ func (s *Service) SubmitAndExecute(ctx context.Context, request ExecutionRequest
 	if request.Timeout <= 0 && handler.Manifest().DefaultTimeout > 0 {
 		request.Timeout = time.Duration(handler.Manifest().DefaultTimeout) * time.Second
 	}
-	executionContext := ctx
+	executionContext := activeCtx
 	cancel := func() {}
 	if request.Timeout > 0 {
-		executionContext, cancel = context.WithTimeout(ctx, request.Timeout)
+		executionContext, cancel = context.WithTimeout(activeCtx, request.Timeout)
 	}
 	if !request.DeadlineAt.IsZero() {
 		var deadlineCancel context.CancelFunc

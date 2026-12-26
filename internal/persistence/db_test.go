@@ -133,6 +133,12 @@ func TestMigrateEphemeralReturningAndDiagnostics(t *testing.T) {
 		t.Fatalf("EphemeralSubscribe: %v", err)
 	}
 	defer cancelSub()
+	if err := db.EphemeralPublish(ctx, "", []byte("x")); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("empty topic err = %v, want ErrInvalidRequest", err)
+	}
+	if err := db.EphemeralPublish(ctx, "conductor.cancel", make([]byte, maxEphemeralPayloadBytes+1)); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("oversized payload err = %v, want ErrInvalidRequest", err)
+	}
 	if err := db.EphemeralPublish(ctx, "conductor.cancel", []byte("exec_123")); err != nil {
 		t.Fatalf("EphemeralPublish: %v", err)
 	}

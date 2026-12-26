@@ -102,16 +102,6 @@ func OpenManaged(ctx context.Context) (*DB, error) {
 	return &DB{db: host, close: runtime.Close, localReady: host.Ready}, nil
 }
 
-// OpenAppFromEnvironment opens either a direct or managed Rhiza App using
-// Rhiza's standard environment contract (RHIZA_APP_MODE / RHIZA_DB_PATH).
-func OpenAppFromEnvironment(ctx context.Context) (*DB, error) {
-	app, err := managedruntime.OpenAppFromEnvironment(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &DB{db: app, close: app.Close, localReady: app.Ready}, nil
-}
-
 func (d *DB) Close() error { return d.close() }
 
 // StartupQuery waits for managed catch-up and a linearizable read within
@@ -362,7 +352,8 @@ func (d *DB) Migrate(ctx context.Context, migrations []Migration) error {
 		}
 		var refused *managedsql.SQLNotSubmittedError
 		if errors.As(err, &refused) && refused.Stage == managedsql.SQLStageAdmission &&
-			!refused.RecoveryRequired && transientAdmission(refused.Cause) {
+			!refused.RecoveryRequired && transientAdmission(refused.Cause) &&
+			!errors.Is(err, rhiza.ErrCommitUnknown) && !errors.Is(err, managedsql.ErrSQLRecoveryRequired) {
 			select {
 			case <-ctx.Done():
 				return errors.Join(ctx.Err(), err)
@@ -370,20 +361,18 @@ func (d *DB) Migrate(ctx context.Context, migrations []Migration) error {
 				continue
 			}
 		}
-		if !transientAdmission(err) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return errors.Join(ctx.Err(), err)
-		case <-time.After(200 * time.Millisecond):
-		}
+		return err
 	}
 }
+
+const maxEphemeralPayloadBytes = 4096
 
 // EphemeralPublish broadcasts a best-effort, non-replicated message over QUIC
 // to local subscribers and active cluster peers without consensus or disk I/O.
 func (d *DB) EphemeralPublish(ctx context.Context, topic string, payload []byte) error {
+	if strings.TrimSpace(topic) == "" || len(payload) > maxEphemeralPayloadBytes {
+		return ErrInvalidRequest
+	}
 	bus, ok := d.db.(ephemeralBus)
 	if !ok {
 		return ErrEphemeralUnsupported
@@ -428,7 +417,14 @@ func (d *DB) ExecuteReturning(ctx context.Context, operation, sql string, args .
 	if err := rhiza.ValidateExecuteRequest(req); err != nil {
 		return rhiza.ExecuteResponse{}, err
 	}
-	return embedded.ExecuteReturning(ctx, req)
+	resp, err := embedded.ExecuteReturning(ctx, req)
+	if err != nil {
+		return rhiza.ExecuteResponse{}, err
+	}
+	if _, err := finalizeExecuteResponse(resp); err != nil {
+		return resp, err
+	}
+	return resp, nil
 }
 
 // Diagnostics exposes local non-consensus observability snapshots from Rhiza.

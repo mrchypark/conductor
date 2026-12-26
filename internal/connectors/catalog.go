@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"sync"
@@ -368,40 +369,65 @@ func NewSSRFSafeHTTPClient(base *http.Client, allowPrivate bool) *http.Client {
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	if !allowPrivate && copyClient.Transport == nil {
+	if !allowPrivate {
 		dialer := &net.Dialer{Timeout: 10 * time.Second}
-		copyClient.Transport = &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				host, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, err
-				}
-				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-				if err != nil {
-					return nil, err
-				}
-				for _, ip := range ips {
-					if isDisallowedIP(ip.IP) {
-						return nil, fmt.Errorf("blocked private or link-local address %s", ip.IP.String())
-					}
-				}
-				for _, ip := range ips {
-					conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-					if dialErr == nil {
-						return conn, nil
-					}
-					err = dialErr
-				}
+		ssrfDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
 				return nil, err
-			},
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for %s", host)
+			}
+			for _, ip := range ips {
+				if isDisallowedIP(ip.IP) {
+					return nil, fmt.Errorf("blocked private or link-local address %s", ip.IP.String())
+				}
+			}
+			for _, ip := range ips {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				err = dialErr
+			}
+			return nil, err
+		}
+		switch tr := copyClient.Transport.(type) {
+		case nil:
+			copyClient.Transport = &http.Transport{DialContext: ssrfDial}
+		case *http.Transport:
+			cloned := tr.Clone()
+			cloned.Proxy = nil
+			cloned.DialTLSContext = nil
+			cloned.DialContext = ssrfDial
+			copyClient.Transport = cloned
 		}
 	}
 	return &copyClient
 }
 
+var (
+	cgnatPrefix   = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	nat64Prefix   = netip.MustParsePrefix("64:ff9b::/96")
+)
+
 func isDisallowedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return cgnatPrefix.Contains(addr) || thisNetPrefix.Contains(addr) || nat64Prefix.Contains(addr)
 }

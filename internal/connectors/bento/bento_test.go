@@ -24,7 +24,12 @@ func TestBentoEnabledAndHandlers(t *testing.T) {
 		t.Fatalf("RegisterHandlers: %v", err)
 	}
 
-	// 1. Test transform.bloblang@1
+	// 1. bento.invoke@1 must be disabled by default (opt-in via CONDUCTOR_ENABLE_BENTO_INVOKE=true)
+	if _, err := reg.Resolve("bento.invoke", "1"); err == nil {
+		t.Fatal("expected bento.invoke@1 to be disabled by default")
+	}
+
+	// 2. Test transform.bloblang@1
 	blobH, err := reg.Resolve("transform.bloblang", "1")
 	if err != nil {
 		t.Fatalf("resolve transform.bloblang@1: %v", err)
@@ -43,8 +48,21 @@ func TestBentoEnabledAndHandlers(t *testing.T) {
 		t.Fatalf("got %+v, want greeting='hello CONDUCTOR'", got)
 	}
 
-	// 2. Test bento.invoke@1 with a pure mapping processor
-	invH, err := reg.Resolve("bento.invoke", "1")
+	// 3. Sandbox check: env() and file() must be rejected in transform.bloblang@1
+	for _, mapping := range []string{`root.x = env("PATH")`, `root.x = file("/etc/hosts")`} {
+		payload, _ := json.Marshal(map[string]any{"mapping": mapping, "input": map[string]any{}})
+		if _, err := blobH.Execute(context.Background(), handlers.Request{Input: payload}); err == nil {
+			t.Fatalf("expected sandbox error for mapping %q", mapping)
+		}
+	}
+
+	// 4. Test bento.invoke@1 with explicit opt-in
+	t.Setenv("CONDUCTOR_ENABLE_BENTO_INVOKE", "true")
+	optInReg := handlers.NewRegistry()
+	if err := RegisterHandlers(optInReg); err != nil {
+		t.Fatalf("RegisterHandlers (opt-in): %v", err)
+	}
+	invH, err := optInReg.Resolve("bento.invoke", "1")
 	if err != nil {
 		t.Fatalf("resolve bento.invoke@1: %v", err)
 	}

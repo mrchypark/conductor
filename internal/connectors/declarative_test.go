@@ -95,6 +95,11 @@ func TestExpandTemplateURL(t *testing.T) {
 	if _, err := expandTemplateURL("https://${mall_id}.cafe24api.com/api/v2", nil); err == nil || !strings.Contains(err.Error(), "mall_id") {
 		t.Fatalf("expected missing mall_id error, got %v", err)
 	}
+	for _, bad := range []string{"evil.com@attacker", "a.b", "bad/path", "-leading"} {
+		if _, err := expandTemplateURL("https://${mall_id}.cafe24api.com/api/v2", map[string]string{"mall_id": bad}); err == nil {
+			t.Fatalf("expected hostname injection rejection for %q", bad)
+		}
+	}
 }
 
 func TestParseRetryAfter(t *testing.T) {

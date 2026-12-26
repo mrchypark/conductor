@@ -39,7 +39,7 @@ func TestStarlarkRawFileReference(t *testing.T) {
 	}
 	catalog := new(connectors.Catalog)
 	catalog.SetCustomLookup(customLookup(store), false)
-	client := connectors.NewSSRFSafeHTTPClient(api.Client(), false)
+	client := connectors.NewSSRFSafeHTTPClient(api.Client(), true)
 	service.SetHostProxy(func(ws, ref, token string, expires time.Time) handlers.HostConnectorFunc {
 		return func(ctx context.Context, call json.RawMessage) (json.RawMessage, error) {
 			return catalog.ExecuteProxyCall(ctx, ws, ref, token, expires, nil, client, call)

@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/amp-labs/connectors v0.0.0-20261219015244-74bf22d2a4d2
 	github.com/mrchypark/gowid-go-sdk v0.1.0
-	github.com/mrchypark/rhiza v0.54.2
+	github.com/mrchypark/rhiza v0.55.0
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/tetratelabs/wazero v1.12.0
@@ -224,7 +224,7 @@ require (
 	github.com/mitchellh/reflectwalk v1.0.2 // indirect
 	github.com/montanaflynn/stats v0.7.1 // indirect
 	github.com/mpvl/unique v0.0.0-20150818121801-cbe035fff7de // indirect
-	github.com/mrchypark/latticedb-go v0.18.0 // indirect
+	github.com/mrchypark/latticedb-go v0.19.0 // indirect
 	github.com/mtibben/percent v0.2.1 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f // indirect

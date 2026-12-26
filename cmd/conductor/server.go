@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -26,6 +27,7 @@ type server struct {
 	wasmPush               wasmArtifactPusher
 	requireWorkspaceHeader bool
 	allowInsecureCustom    bool
+	adminToken             string
 }
 
 func newServer(service *executions.Service, registry *handlers.Registry, catalog *ampconnectors.Catalog) *server {
@@ -35,6 +37,7 @@ func newServer(service *executions.Service, registry *handlers.Registry, catalog
 		catalog:                catalog,
 		requireWorkspaceHeader: strings.EqualFold(os.Getenv("CONDUCTOR_REQUIRE_WORKSPACE_HEADER"), "true"),
 		allowInsecureCustom:    strings.EqualFold(os.Getenv("CONDUCTOR_ALLOW_INSECURE_CUSTOM_CONNECTORS"), "true"),
+		adminToken:             strings.TrimSpace(os.Getenv("CONDUCTOR_ADMIN_TOKEN")),
 	}
 }
 
@@ -54,6 +57,17 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		case "/v1/persistence/diagnostics":
+			if s.adminToken == "" {
+				writeError(w, http.StatusNotFound, "route not found")
+				return
+			}
+			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") ||
+				subtle.ConstantTimeCompare([]byte(auth), []byte(s.adminToken)) != 1 {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
 			if s.store == nil {
 				writeError(w, http.StatusServiceUnavailable, "store unavailable")
 				return

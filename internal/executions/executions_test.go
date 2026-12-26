@@ -663,3 +663,49 @@ func TestCancelQueuedExecutionPersistsTerminalCallback(t *testing.T) {
 		t.Fatal(callback.Status)
 	}
 }
+
+func TestCancelActiveExecutionWithDefaultTimeout(t *testing.T) {
+	store, err := storage.Open(context.Background(), "file:"+t.TempDir()+"/db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	r := handlers.NewRegistry()
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	h, _ := handlers.NewFuncHandler(handlers.Manifest{Key: "cancel.active", Version: "1", DefaultTimeout: 5}, func(ctx context.Context, _ handlers.Request) (handlers.Result, error) {
+		close(started)
+		<-ctx.Done()
+		close(cancelled)
+		return handlers.Result{}, ctx.Err()
+	})
+	_ = r.Register(h)
+	s, _ := NewService(store, r)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.SubmitAndExecute(context.Background(), ExecutionRequest{
+			ExecutionRequestID: "cancel-active-1",
+			HandlerKey:         "cancel.active",
+			HandlerVersion:     "1",
+		})
+		done <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	if _, err := s.Cancel(context.Background(), "exec_cancel-active-1"); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("active handler context was not cancelled by Cancel()")
+	}
+	<-done
+}

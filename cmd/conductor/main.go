@@ -465,6 +465,13 @@ func rhizaConfig(dataDir string) (persistence.Config, error) {
 		}
 		config.CheckpointRetainCount = n
 	}
+	if value := os.Getenv("CONDUCTOR_RHIZA_BATCH_DELAY"); value != "" {
+		d, err := time.ParseDuration(value)
+		if err != nil {
+			return persistence.Config{}, fmt.Errorf("parse CONDUCTOR_RHIZA_BATCH_DELAY: %w", err)
+		}
+		config.ObjStoreBatchDelay = d
+	}
 	if config.ObjStoreEndpoint != "" && config.ObjStoreProvider == "" {
 		config.ObjStoreProvider = "s3"
 	}

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,10 +48,13 @@ type VerificationSpec struct {
 
 // CredentialField describes an expected credential input field.
 type CredentialField struct {
-	Required    bool   `yaml:"required,omitempty" json:"required,omitempty"`
-	Pattern     string `yaml:"pattern,omitempty" json:"pattern,omitempty"`
-	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	Required    bool           `yaml:"required,omitempty" json:"required,omitempty"`
+	Pattern     string         `yaml:"pattern,omitempty" json:"pattern,omitempty"`
+	Description string         `yaml:"description,omitempty" json:"description,omitempty"`
+	compiled    *regexp.Regexp `yaml:"-" json:"-"`
 }
+
+const maxCredentialLength = 4096
 
 // VerificationResult reports the outcome of Catalog.VerifyConnection.
 type VerificationResult struct {
@@ -68,6 +74,19 @@ func init() {
 	var parsed builtinCatalogFile
 	if err := yaml.Unmarshal(builtinProvidersYAML, &parsed); err != nil {
 		panic(fmt.Sprintf("parse builtin providers.yaml: %v", err))
+	}
+	for name, spec := range parsed.Providers {
+		for field, rule := range spec.Credentials {
+			if rule.Pattern != "" {
+				re, err := regexp.Compile(rule.Pattern)
+				if err != nil {
+					panic(fmt.Sprintf("compile credential pattern for %s.%s: %v", name, field, err))
+				}
+				rule.compiled = re
+				spec.Credentials[field] = rule
+			}
+		}
+		parsed.Providers[name] = spec
 	}
 	builtinDeclarative = parsed.Providers
 	existing := make(map[string]bool, len(providers.AllNames()))
@@ -118,11 +137,35 @@ func (p DeclarativeProvider) toProviderInfo(name string) providers.ProviderInfo 
 	return info
 }
 
-// DeclarativeMeta returns the cleanroom declarative metadata (verification
-// probe, categories, credential schema) for a built-in provider, if defined.
+// DeclarativeMeta returns a deep copy of the cleanroom declarative metadata
+// (verification probe, categories, credential schema) for a built-in provider.
 func (c *Catalog) DeclarativeMeta(name string) (DeclarativeProvider, bool) {
 	spec, ok := builtinDeclarative[name]
-	return spec, ok
+	if !ok {
+		return DeclarativeProvider{}, false
+	}
+	return spec.clone(), true
+}
+
+func (p DeclarativeProvider) clone() DeclarativeProvider {
+	out := p
+	if p.Categories != nil {
+		out.Categories = slices.Clone(p.Categories)
+	}
+	if p.Headers != nil {
+		out.Headers = maps.Clone(p.Headers)
+	}
+	if p.Credentials != nil {
+		out.Credentials = maps.Clone(p.Credentials)
+	}
+	if p.Verification != nil {
+		v := *p.Verification
+		if v.Headers != nil {
+			v.Headers = maps.Clone(v.Headers)
+		}
+		out.Verification = &v
+	}
+	return out
 }
 
 // ValidateCredentials checks creds against the provider's declarative schema.
@@ -139,13 +182,20 @@ func (p DeclarativeProvider) ValidateCredentials(creds Credentials) error {
 		default:
 			val = creds.Custom[field]
 		}
+		if len(val) > maxCredentialLength {
+			return fmt.Errorf("credential field %q exceeds maximum length", field)
+		}
 		if rule.Required && strings.TrimSpace(val) == "" {
 			return fmt.Errorf("missing required credential field %q", field)
 		}
 		if val != "" && rule.Pattern != "" {
-			re, err := regexp.Compile(rule.Pattern)
-			if err != nil {
-				return fmt.Errorf("invalid pattern for field %q: %w", field, err)
+			re := rule.compiled
+			if re == nil {
+				var err error
+				re, err = regexp.Compile(rule.Pattern)
+				if err != nil {
+					return fmt.Errorf("invalid pattern for field %q: %w", field, err)
+				}
 			}
 			if !re.MatchString(val) {
 				return fmt.Errorf("credential field %q does not match expected format", field)
@@ -175,8 +225,11 @@ func (c *Catalog) VerifyConnection(ctx context.Context, workspaceID, name string
 	}
 	target := strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(spec.Verification.Endpoint, "/")
 	parsed, err := url.Parse(target)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil {
 		return VerificationResult{}, fmt.Errorf("invalid verification URL for %q", name)
+	}
+	if client == nil && !strings.EqualFold(parsed.Scheme, "https") {
+		return VerificationResult{}, fmt.Errorf("verification URL for %q must use https", name)
 	}
 
 	method := spec.Verification.Method
@@ -205,7 +258,8 @@ func (c *Catalog) VerifyConnection(ctx context.Context, workspaceID, name string
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return VerificationResult{Valid: false, Message: err.Error()}, err
+		safeErr := sanitizeURLError(err)
+		return VerificationResult{Valid: false, Message: safeErr.Error()}, safeErr
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -223,10 +277,30 @@ func (c *Catalog) VerifyConnection(ctx context.Context, workspaceID, name string
 	return res, nil
 }
 
+func sanitizeURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		redacted := *ue
+		if u, parseErr := url.Parse(ue.URL); parseErr == nil {
+			u.RawQuery = ""
+			u.User = nil
+			redacted.URL = u.String()
+		} else {
+			redacted.URL = "<redacted>"
+		}
+		return &redacted
+	}
+	return err
+}
+
 func applyDeclarativeAuth(req *http.Request, spec DeclarativeProvider, creds Credentials) {
 	switch strings.ToLower(spec.AuthType) {
 	case "basic":
 		req.SetBasicAuth(creds.BasicUser, creds.BasicPass)
+	case "oauth2":
+		if creds.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+creds.APIKey)
+		}
 	default:
 		if creds.APIKey == "" {
 			return
@@ -245,23 +319,48 @@ func applyDeclarativeAuth(req *http.Request, spec DeclarativeProvider, creds Cre
 	}
 }
 
-var templateVarRE = regexp.MustCompile(`\$\{([a-zA-Z0-9_]+)\}`)
+var (
+	templateVarRE = regexp.MustCompile(`\$\{([a-zA-Z0-9_]+)\}`)
+	dnsLabelRE    = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+)
 
 func expandTemplateURL(raw string, vars map[string]string) (string, error) {
+	schemeSep := strings.Index(raw, "://")
+	hostEnd := len(raw)
+	if schemeSep >= 0 {
+		if slash := strings.IndexByte(raw[schemeSep+3:], '/'); slash >= 0 {
+			hostEnd = schemeSep + 3 + slash
+		}
+	}
 	var missing []string
-	expanded := templateVarRE.ReplaceAllStringFunc(raw, func(match string) string {
-		key := match[2 : len(match)-1]
+	var invalidErr error
+	var out strings.Builder
+	last := 0
+	for _, loc := range templateVarRE.FindAllStringSubmatchIndex(raw, -1) {
+		out.WriteString(raw[last:loc[0]])
+		key := raw[loc[2]:loc[3]]
 		val := strings.TrimSpace(vars[key])
 		if val == "" {
 			missing = append(missing, key)
-			return match
+			out.WriteString(raw[loc[0]:loc[1]])
+		} else if schemeSep >= 0 && loc[0] < hostEnd {
+			if !dnsLabelRE.MatchString(val) {
+				invalidErr = fmt.Errorf("invalid hostname template variable %q", key)
+			}
+			out.WriteString(val)
+		} else {
+			out.WriteString(url.PathEscape(val))
 		}
-		return url.PathEscape(val)
-	})
+		last = loc[1]
+	}
+	out.WriteString(raw[last:])
 	if len(missing) > 0 {
 		return "", fmt.Errorf("missing template variables for base_url: %s", strings.Join(missing, ", "))
 	}
-	return expanded, nil
+	if invalidErr != nil {
+		return "", invalidErr
+	}
+	return out.String(), nil
 }
 
 // ParseRetryAfter parses an HTTP Retry-After header (delta-seconds or HTTP-date).

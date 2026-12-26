@@ -65,7 +65,7 @@ forward() {
     cat "$tmp/pf"; exit 1
 }
 http() { curl --noproxy '*' --max-time 90 --fail-with-body -sS "$@"; }
-# v0.54.2 multi-platform release; use the same digest for operator and init.
+# v0.55.0 multi-platform release; use the same digest for operator and init.
 rhiza=$(jq -er ".InitImage" "$dir/runtime.json")
 source_uid=
 render() { sed "s/NS_ID/$ns/g;s|IMAGE_REF|$image|g;s|RHIZA_IMAGE|$rhiza|g;s/SOURCE_UID/$source_uid/g" "$dir/$1.yaml"; }

@@ -16,7 +16,7 @@ func TestReferenceHostGuard(t *testing.T) { checkGuard(t, "dr/", "source.yaml", 
 
 func checkGuard(t *testing.T, dir, clusterFile string, embedded bool) {
 	writer := "example.invalid/conductor@sha256:" + strings.Repeat("a", 64)
-	initImage := "ghcr.io/mrchypark/rhiza-operator@sha256:4f4413f35b44b3ef6c4cff3fc3f1209ebfb2383c16372591abed7ffdca6ffecf"
+	initImage := "ghcr.io/mrchypark/rhiza-operator@sha256:b461e1e46e726f5f1d1d3ef043bebf3e32fd781f9c8cd00e4c68694d8f9202ab"
 	if !embedded {
 		writer = initImage
 	}
@@ -42,6 +42,9 @@ func checkGuard(t *testing.T, dir, clusterFile string, embedded bool) {
 	}
 	if !profile.HasGuardProfile() || profile.GuardVersion() != operator.BeforeAckVersion || profile.WriterImage != writer || profile.InitImage != initImage {
 		t.Fatal("invalid guard profile")
+	}
+	if embedded && (!profile.Storage.ObjStoreArchiveCompression || !profile.Storage.ObjStoreArchiveInline) {
+		t.Fatal("embedded profile must enable objstore_archive_compression and objstore_archive_inline")
 	}
 	expectedService := "conductor"
 	if !embedded {
