@@ -638,8 +638,8 @@ github.com/mrchypark/gowid-go-sdk v0.1.0 h1:UdOogim73ZxA31OX8jTelq/9lkdj4rNC1Zke
 github.com/mrchypark/gowid-go-sdk v0.1.0/go.mod h1:qTsN/lsgNiqT8bMlmEmaL7hpKwjZSbd8FOkK6AHcqck=
 github.com/mrchypark/latticedb-go v0.19.0 h1:YjOm3Xc3gZW6yRl4eKayQTypDlKuAvwGxJZym+zVADg=
 github.com/mrchypark/latticedb-go v0.19.0/go.mod h1:m/w+Veg+JhzPDccZ0vkOzwZnihYzIZn56g2UFaNmPBI=
-github.com/mrchypark/rhiza v0.55.0 h1:9SiSVhUUoygWMG5fA/sC7AwNASUF2HzZRXAz+0etWi0=
-github.com/mrchypark/rhiza v0.55.0/go.mod h1:aUTX4R7KddGvqF7Y0+tDOgU7Nutn0aTPh3kr+EvqGVY=
+github.com/mrchypark/rhiza v0.55.1 h1:hsFW1p1tLn9GOZa9HWWIhKBcD4G/1sr9jKHXKYYa9po=
+github.com/mrchypark/rhiza v0.55.1/go.mod h1:aUTX4R7KddGvqF7Y0+tDOgU7Nutn0aTPh3kr+EvqGVY=
 github.com/mtibben/percent v0.2.1 h1:5gssi8Nqo8QU/r2pynCm+hBQHpkB/uNK7BJCFogWdzs=
 github.com/mtibben/percent v0.2.1/go.mod h1:KG9uO+SZkUp+VkRHsCdYQV3XSZrrSpR3O9ibNBTZrns=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
