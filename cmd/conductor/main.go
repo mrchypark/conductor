@@ -62,6 +62,42 @@ func loadStarlarkHandlers(ctx context.Context, store *storage.Store, registry *h
 	return nil
 }
 
+func loadDJSHandlers(ctx context.Context, store *storage.Store, registry *handlers.Registry, runtime *handlers.DJSRuntime) error {
+	if store == nil || runtime == nil {
+		return nil
+	}
+	records, err := store.ListDJSHandlers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		sourceHash := fmt.Sprintf("%x", sha256.Sum256(record.Source))
+		if sourceHash != record.SourceHash {
+			return fmt.Errorf("djs handler %s/%s@%s source hash mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
+		}
+		var manifest handlers.Manifest
+		if err := json.Unmarshal(record.ManifestJSON, &manifest); err != nil {
+			return fmt.Errorf("djs handler %s/%s@%s manifest: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+		}
+		if manifest.Key != record.HandlerKey || manifest.Version != record.Version {
+			return fmt.Errorf("djs handler %s/%s@%s manifest identity mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
+		}
+		handler, err := runtime.NewHandler(ctx, handlers.DJSSpec{
+			Manifest:   manifest,
+			Source:     record.Source,
+			MaxFuel:    record.MaxFuel,
+			SourceHash: record.SourceHash,
+		})
+		if err != nil {
+			return fmt.Errorf("djs handler %s/%s@%s: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+		}
+		if err := registry.RegisterScoped(record.WorkspaceID, handler); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func loadWASMHandlers(ctx context.Context, store *storage.Store, registry *handlers.Registry, runtime *handlers.WASMRuntime, fetch wasmArtifactFetcher) error {
 	if store == nil || runtime == nil || fetch == nil {
 		return nil
@@ -176,6 +212,11 @@ func run(addr, dsn string) (err error) {
 	registry := handlers.NewRegistry()
 	wasmRuntime := handlers.NewWASMRuntime(ctx)
 	defer wasmRuntime.Close(ctx)
+	djsRuntime, err := handlers.NewDJSRuntime(ctx)
+	if err != nil {
+		return fmt.Errorf("initialize djs runtime: %w", err)
+	}
+	defer djsRuntime.Close(ctx)
 
 	wasmRegistry := strings.TrimSpace(os.Getenv("CONDUCTOR_WASM_REGISTRY"))
 	allowedRegistries := strings.TrimSpace(os.Getenv("CONDUCTOR_WASM_REGISTRIES"))
@@ -206,6 +247,9 @@ func run(addr, dsn string) (err error) {
 		return err
 	}
 	if err := loadStarlarkHandlers(startup, store, registry); err != nil {
+		return err
+	}
+	if err := loadDJSHandlers(startup, store, registry, djsRuntime); err != nil {
 		return err
 	}
 	if err := loadWASMHandlers(startup, store, registry, wasmRuntime, wasmFetch); err != nil {
@@ -323,6 +367,7 @@ func run(addr, dsn string) (err error) {
 	srv := newServer(service, registry, catalog)
 	srv.store = store
 	srv.wasmRuntime = wasmRuntime
+	srv.djsRuntime = djsRuntime
 	srv.wasmFetch = wasmFetch
 	srv.wasmPush = wasmPush
 	httpServer := &http.Server{

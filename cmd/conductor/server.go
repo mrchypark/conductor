@@ -23,6 +23,7 @@ type server struct {
 	catalog                *ampconnectors.Catalog
 	store                  *storage.Store
 	wasmRuntime            *handlers.WASMRuntime
+	djsRuntime             *handlers.DJSRuntime
 	wasmFetch              wasmArtifactFetcher
 	wasmPush               wasmArtifactPusher
 	requireWorkspaceHeader bool

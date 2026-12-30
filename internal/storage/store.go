@@ -148,8 +148,12 @@ func (s *Store) migrate(ctx context.Context) error {
 		ss = append(ss, st(q))
 	}
 	ss = append(ss, st(`INSERT OR IGNORE INTO schema_metadata(id,identity) VALUES(1,'`+schemaIdentity+`')`))
-	if err = s.db.Migrate(ctx, []persistence.Migration{{Version: 1, Name: schemaIdentity, Statements: ss}}); errors.Is(err, persistence.ErrMigrateUnsupported) {
-		if _, err = s.db.Mutate(ctx, "initialize conductor schema", ss...); err != nil {
+	djsDDL := st(`CREATE TABLE IF NOT EXISTS djs_handlers(workspace_id TEXT NOT NULL,handler_key TEXT NOT NULL,version TEXT NOT NULL,manifest_json BLOB NOT NULL,source BLOB NOT NULL,max_fuel INTEGER NOT NULL,source_hash TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(workspace_id,handler_key,version))`)
+	if err = s.db.Migrate(ctx, []persistence.Migration{
+		{Version: 1, Name: schemaIdentity, Statements: ss},
+		{Version: 2, Name: "djs-handlers-v1", Statements: []persistence.Statement{djsDDL}},
+	}); errors.Is(err, persistence.ErrMigrateUnsupported) {
+		if _, err = s.db.Mutate(ctx, "initialize conductor schema", append(ss, djsDDL)...); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -238,6 +242,13 @@ func (s *Store) ensureRedesignSchema(ctx context.Context) error {
 	}
 	if !hasStarlark {
 		stmts = append(stmts, st(`CREATE TABLE IF NOT EXISTS starlark_handlers(workspace_id TEXT NOT NULL,handler_key TEXT NOT NULL,version TEXT NOT NULL,manifest_json BLOB NOT NULL,source BLOB NOT NULL,max_steps INTEGER NOT NULL,source_hash TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(workspace_id,handler_key,version))`))
+	}
+	hasDJS, err := s.hasTable(ctx, "djs_handlers")
+	if err != nil {
+		return err
+	}
+	if !hasDJS {
+		stmts = append(stmts, st(`CREATE TABLE IF NOT EXISTS djs_handlers(workspace_id TEXT NOT NULL,handler_key TEXT NOT NULL,version TEXT NOT NULL,manifest_json BLOB NOT NULL,source BLOB NOT NULL,max_fuel INTEGER NOT NULL,source_hash TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(workspace_id,handler_key,version))`))
 	}
 	hasCustom, err := s.hasTable(ctx, "custom_connectors")
 	if err != nil {

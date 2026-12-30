@@ -16,6 +16,13 @@ type StarlarkHandlerRecord struct {
 	SourceHash                       string
 }
 
+type DJSHandlerRecord struct {
+	WorkspaceID, HandlerKey, Version string
+	ManifestJSON, Source             []byte
+	MaxFuel                          int
+	SourceHash                       string
+}
+
 type WASMHandlerRecord struct {
 	WorkspaceID, HandlerKey, Version        string
 	ManifestJSON                            []byte
@@ -136,6 +143,67 @@ func (s *Store) ListStarlarkHandlers(ctx context.Context) ([]StarlarkHandlerReco
 	out := make([]StarlarkHandlerRecord, 0, len(rows))
 	for _, x := range rows {
 		out = append(out, StarlarkHandlerRecord{WorkspaceID: str(x[0]), HandlerKey: str(x[1]), Version: str(x[2]), ManifestJSON: blob(x[3]), Source: blob(x[4]), MaxSteps: num(x[5]), SourceHash: str(x[6])})
+	}
+	return out, nil
+}
+
+func (s *Store) SaveDJSHandler(ctx context.Context, r DJSHandlerRecord) (bool, error) {
+	if r.WorkspaceID == "" || r.HandlerKey == "" || r.Version == "" || len(r.ManifestJSON) == 0 || len(r.Source) == 0 || r.SourceHash == "" {
+		return false, errors.New("djs handler workspace_id, key, version, manifest, source, and hash are required")
+	}
+	old, e := s.GetDJSHandler(ctx, r.WorkspaceID, r.HandlerKey, r.Version)
+	if e == nil {
+		return false, compareDJS(old, r)
+	}
+	if !errors.Is(e, ErrNotFound) {
+		return false, e
+	}
+	_, e = s.db.Mutate(ctx, "save djs handler", stm(`INSERT OR IGNORE INTO djs_handlers(workspace_id,handler_key,version,manifest_json,source,max_fuel,source_hash,created_at) VALUES(?,?,?,?,?,?,?,?)`, r.WorkspaceID, r.HandlerKey, r.Version, r.ManifestJSON, r.Source, r.MaxFuel, r.SourceHash, now()))
+	if e != nil {
+		return false, e
+	}
+	old, e = s.GetDJSHandler(ctx, r.WorkspaceID, r.HandlerKey, r.Version)
+	if e != nil {
+		return false, e
+	}
+	return true, compareDJS(old, r)
+}
+
+func compareDJS(old, r DJSHandlerRecord) error {
+	if old.SourceHash != r.SourceHash || !bytes.Equal(old.ManifestJSON, r.ManifestJSON) || old.MaxFuel != r.MaxFuel {
+		return errors.New("djs handler version already exists with different definition")
+	}
+	return nil
+}
+
+func (s *Store) GetDJSHandler(ctx context.Context, workspaceID, key, version string) (DJSHandlerRecord, error) {
+	rows, e := s.db.Query(ctx, `SELECT manifest_json,source,max_fuel,source_hash FROM djs_handlers WHERE workspace_id=? AND handler_key=? AND version=?`, workspaceID, key, version)
+	if e != nil {
+		return DJSHandlerRecord{}, e
+	}
+	if len(rows) == 0 {
+		return DJSHandlerRecord{}, ErrNotFound
+	}
+	x := rows[0]
+	return DJSHandlerRecord{WorkspaceID: workspaceID, HandlerKey: key, Version: version, ManifestJSON: blob(x[0]), Source: blob(x[1]), MaxFuel: num(x[2]), SourceHash: str(x[3])}, nil
+}
+
+func (s *Store) DeleteDJSHandler(ctx context.Context, workspaceID, key, version, hash string) error {
+	if workspaceID == "" || key == "" || version == "" || hash == "" {
+		return errors.New("djs handler workspace_id, key, version, and hash are required")
+	}
+	_, e := s.db.Mutate(ctx, "delete djs handler", stm(`DELETE FROM djs_handlers WHERE workspace_id=? AND handler_key=? AND version=? AND source_hash=?`, workspaceID, key, version, hash))
+	return e
+}
+
+func (s *Store) ListDJSHandlers(ctx context.Context) ([]DJSHandlerRecord, error) {
+	rows, e := s.db.StartupQuery(ctx, `SELECT workspace_id,handler_key,version,manifest_json,source,max_fuel,source_hash FROM djs_handlers ORDER BY workspace_id,handler_key,version`)
+	if e != nil {
+		return nil, e
+	}
+	out := make([]DJSHandlerRecord, 0, len(rows))
+	for _, x := range rows {
+		out = append(out, DJSHandlerRecord{WorkspaceID: str(x[0]), HandlerKey: str(x[1]), Version: str(x[2]), ManifestJSON: blob(x[3]), Source: blob(x[4]), MaxFuel: num(x[5]), SourceHash: str(x[6])})
 	}
 	return out, nil
 }

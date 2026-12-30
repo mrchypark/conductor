@@ -34,7 +34,34 @@ func (s *server) getHandlerDefinition(w http.ResponseWriter, r *http.Request, wo
 	key, version := query.Get("handler_key"), query.Get("version")
 	record, err := s.store.GetStarlarkHandler(r.Context(), workspaceID, key, version)
 	if errors.Is(err, storage.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "stored Starlark source unavailable for handler")
+		djsRec, djsErr := s.store.GetDJSHandler(r.Context(), workspaceID, key, version)
+		if errors.Is(djsErr, storage.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "stored source unavailable for handler")
+			return
+		}
+		if djsErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load handler definition")
+			return
+		}
+		var manifest handlers.Manifest
+		hash := sha256.Sum256(djsRec.Source)
+		if len(djsRec.Source) == 0 || len(djsRec.Source) > 256<<10 || !utf8.Valid(djsRec.Source) || fmt.Sprintf("%x", hash[:]) != djsRec.SourceHash || len(djsRec.ManifestJSON) > (6<<20)+1024 || json.Unmarshal(djsRec.ManifestJSON, &manifest) != nil || manifest.Key != key || manifest.Version != djsRec.Version {
+			writeError(w, http.StatusInternalServerError, "invalid stored handler definition")
+			return
+		}
+		response, mErr := json.Marshal(struct {
+			Kind     string            `json:"kind"`
+			Manifest handlers.Manifest `json:"manifest"`
+			Source   string            `json:"source"`
+			MaxFuel  int               `json:"max_fuel"`
+		}{"djs", manifest, string(djsRec.Source), djsRec.MaxFuel})
+		if mErr != nil || len(response) > (6<<20)+4096 {
+			writeError(w, http.StatusInternalServerError, "handler definition exceeds response limit")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(response)
 		return
 	}
 	if err != nil {
@@ -68,6 +95,7 @@ type handlerRegisterRequest struct {
 	Manifest   handlers.Manifest `json:"manifest"`
 	Source     string            `json:"source"`
 	MaxSteps   int               `json:"max_steps,omitempty"`
+	MaxFuel    int               `json:"max_fuel,omitempty"`
 	Artifact   string            `json:"artifact,omitempty"`
 	ABI        string            `json:"abi,omitempty"`
 }
@@ -114,6 +142,15 @@ func (s *server) deleteFunctionVersion(w http.ResponseWriter, r *http.Request, w
 			}
 		} else if !errors.Is(err, storage.ErrNotFound) {
 			writeError(w, http.StatusInternalServerError, "failed to check starlark function version")
+			return
+		}
+		if rec, err := s.store.GetDJSHandler(r.Context(), workspaceID, functionID, version); err == nil {
+			if delErr := s.store.DeleteDJSHandler(r.Context(), workspaceID, functionID, version, rec.SourceHash); delErr != nil {
+				writeError(w, http.StatusInternalServerError, "failed to delete djs function version")
+				return
+			}
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "failed to check djs function version")
 			return
 		}
 		if rec, err := s.store.GetWASMHandler(r.Context(), workspaceID, functionID, version); err == nil {
@@ -174,11 +211,59 @@ func (s *server) registerHandlerWithKey(w http.ResponseWriter, r *http.Request, 
 	switch input.Kind {
 	case "starlark":
 		s.registerStarlarkHandler(w, r, workspaceID, input)
+	case "djs":
+		s.registerDJSHandler(w, r, workspaceID, input)
 	case "wasm":
 		s.registerWASMHandler(w, r, workspaceID, input)
 	default:
-		writeError(w, http.StatusBadRequest, "handler kind must be starlark or wasm")
+		writeError(w, http.StatusBadRequest, "handler kind must be starlark, djs, or wasm")
 	}
+}
+
+func (s *server) registerDJSHandler(w http.ResponseWriter, r *http.Request, workspaceID string, input handlerRegisterRequest) {
+	if s.djsRuntime == nil {
+		writeError(w, http.StatusServiceUnavailable, "djs runtime is not configured")
+		return
+	}
+	handler, err := s.djsRuntime.NewHandler(r.Context(), handlers.DJSSpec{
+		Manifest: input.Manifest,
+		Source:   []byte(input.Source),
+		MaxFuel:  input.MaxFuel,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.registry.RegisterScoped(workspaceID, handler); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if s.store != nil {
+		manifestJSON, marshalErr := json.Marshal(handler.Manifest())
+		hash := sha256.Sum256([]byte(input.Source))
+		created, saveErr := s.store.SaveDJSHandler(r.Context(), storage.DJSHandlerRecord{
+			WorkspaceID:  workspaceID,
+			HandlerKey:   handler.Manifest().Key,
+			Version:      handler.Manifest().Version,
+			ManifestJSON: manifestJSON,
+			Source:       []byte(input.Source),
+			MaxFuel:      handler.MaxFuel(),
+			SourceHash:   fmt.Sprintf("%x", hash[:]),
+		})
+		if marshalErr != nil || saveErr != nil {
+			if created {
+				_ = s.store.DeleteDJSHandler(r.Context(), workspaceID, handler.Manifest().Key, handler.Manifest().Version, fmt.Sprintf("%x", hash[:]))
+			}
+			s.registry.UnregisterScoped(workspaceID, handler.Manifest().Key, handler.Manifest().Version)
+			if marshalErr != nil {
+				writeError(w, http.StatusInternalServerError, "failed to encode handler manifest")
+			} else {
+				writeError(w, http.StatusConflict, saveErr.Error())
+			}
+			return
+		}
+	}
+	writeJSON(w, http.StatusCreated, handler.Manifest())
 }
 
 func (s *server) registerStarlarkHandler(w http.ResponseWriter, r *http.Request, workspaceID string, input handlerRegisterRequest) {
