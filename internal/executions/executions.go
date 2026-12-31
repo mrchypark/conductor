@@ -96,17 +96,21 @@ func (r *ExecutionRequest) UnmarshalJSON(data []byte) error {
 	type alias ExecutionRequest
 	var wire struct {
 		*alias
-		Handler        string          `json:"handler"`
-		HandlerKey     string          `json:"handler_key"`
-		FunctionID     string          `json:"function_id"`
-		Operation      string          `json:"operation"`
-		OperationKey   string          `json:"operation_key"`
-		TimeoutSeconds *float64        `json:"timeout_seconds"`
-		RetryPolicy    json.RawMessage `json:"retry_policy"`
+		ServiceExecution json.RawMessage `json:"service_execution"`
+		Handler          string          `json:"handler"`
+		HandlerKey       string          `json:"handler_key"`
+		FunctionID       string          `json:"function_id"`
+		Operation        string          `json:"operation"`
+		OperationKey     string          `json:"operation_key"`
+		TimeoutSeconds   *float64        `json:"timeout_seconds"`
+		RetryPolicy      json.RawMessage `json:"retry_policy"`
 	}
 	wire.alias = (*alias)(r)
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
+	}
+	if wire.ServiceExecution != nil {
+		return errors.New("service_execution requires the dedicated scheduler endpoint")
 	}
 	if r.HandlerKey == "" {
 		r.HandlerKey = wire.Handler

@@ -200,6 +200,9 @@ func openStore(ctx context.Context, dir string) (*storage.Store, error) {
 }
 
 func run(addr, dsn string) (err error) {
+	if config, ok := os.LookupEnv("CONDUCTOR_SERVICE_CONFIG"); ok {
+		return runScheduled(addr, dsn, config)
+	}
 	ctx := context.Background()
 	store, err := openStore(ctx, dsn)
 	if err != nil {

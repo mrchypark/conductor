@@ -175,6 +175,11 @@ func executionRequestFromEvent(event eventRequest) (executions.ExecutionRequest,
 }
 
 func unmarshalEventContext(values map[string]json.RawMessage, target *eventExecutionContext) error {
+	for field := range values {
+		if strings.EqualFold(field, "service_execution") {
+			return errors.New("events cannot submit scheduled service executions")
+		}
+	}
 	if len(values) == 0 {
 		return nil
 	}
