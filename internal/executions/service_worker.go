@@ -115,7 +115,7 @@ func (a *scheduledAttempt) binding(ctx context.Context, write bool) (ServiceBind
 	if b.Workspace != e.WorkspaceID || b.OrganizationID != e.OrganizationID || b.Submitter != e.Submitter ||
 		b.Ref != e.BindingRef || b.Revision != e.BindingRevision || b.ScheduleID != e.ScheduleID ||
 		b.SnapshotGeneration <= 0 || !time.Now().Before(b.ExpiresAt) ||
-		len(e.Payload) == 0 || ServiceBindingFingerprint(b) != string(e.Payload) {
+		!b.validHandlerInput() || len(e.Payload) == 0 || ServiceBindingFingerprint(b) != string(e.Payload) {
 		return ServiceBinding{}, ErrServiceDenied
 	}
 	if err := a.worker.Queue.Check(ctx, e, b.SnapshotGeneration, write, time.Now()); err != nil {

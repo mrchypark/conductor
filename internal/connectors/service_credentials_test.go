@@ -334,3 +334,14 @@ func TestServiceWriteFences(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceInvokeRejectsOperationMismatch(t *testing.T) {
+	f := newServiceFixture(t)
+	_, err := f.caller.Invoke(t.Context(), handlers.Request{
+		HandlerKey: "connector.invoke", HandlerVersion: "2",
+		OperationKey: "other", Input: json.RawMessage(serviceInput),
+	})
+	if err != ErrServiceDenied || f.trace != "" {
+		t.Fatalf("expected denial before external calls, got %v trace=%q", err, f.trace)
+	}
+}

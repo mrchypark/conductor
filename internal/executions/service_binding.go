@@ -101,6 +101,14 @@ func serviceNames(names ...string) bool {
 	return true
 }
 
+func (b ServiceBinding) validHandlerInput() bool {
+	if b.Handler != "connector.invoke" {
+		return true
+	}
+	op, err := connectors.ParseServiceOperation(b.Input)
+	return b.HandlerVersion == "2" && b.Source == "" && err == nil && op == b.Operation
+}
+
 func (b ServiceBinding) valid() bool {
 	c := b.Connection
 	if !serviceNames(b.OrganizationID, b.Workspace, b.Submitter, b.ServiceAccount, b.ScheduleID, b.Ref, b.Handler, b.HandlerVersion, b.Operation, b.ResourceID, b.FunctionHash, b.GrantIssuer, b.GrantClientID, b.GrantSubject, b.GrantAudience, b.GrantScope) ||
@@ -109,11 +117,7 @@ func (b ServiceBinding) valid() bool {
 		b.FunctionHash != b.ContentHash() || !jsontext.Value(b.Input).IsValid() || !strings.HasPrefix(strings.TrimSpace(string(b.Input)), "{") {
 		return false
 	}
-	if b.Handler == "connector.invoke" {
-		if b.HandlerVersion != "2" || b.Source != "" {
-			return false
-		}
-	} else if strings.TrimSpace(b.Source) == "" {
+	if !b.validHandlerInput() || (b.Handler != "connector.invoke" && strings.TrimSpace(b.Source) == "") {
 		return false
 	}
 	// An exact subset only: a changed path, body, account or output mask

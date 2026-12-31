@@ -77,6 +77,16 @@ func (s ServiceCaller) check(ctx context.Context, r ServiceRule) error {
 	return ctx.Err()
 }
 
+// ParseServiceOperation accepts only a single, nonempty operation field.
+func ParseServiceOperation(input json.RawMessage) (string, error) {
+	fields, ok := serviceObject(input)
+	var op string
+	if !ok || len(fields) != 1 || json.Unmarshal(fields["operation"], &op) != nil || op == "" {
+		return "", ErrServiceDenied
+	}
+	return op, nil
+}
+
 // Call is the service-only entry for both connector.invoke@2 and
 // handlers.WithHostConnector. No guest-provided URL, body or credentials.
 func (s ServiceCaller) Call(ctx context.Context, input json.RawMessage) (json.RawMessage, error) {
@@ -86,10 +96,9 @@ func (s ServiceCaller) Call(ctx context.Context, input json.RawMessage) (json.Ra
 	if err := ValidateServiceConnection(s.Connection, s.Rules); err != nil {
 		return nil, err
 	}
-	fields, ok := serviceObject(input)
-	var op string
-	if !ok || len(fields) != 1 || json.Unmarshal(fields["operation"], &op) != nil {
-		return nil, ErrServiceDenied
+	op, err := ParseServiceOperation(input)
+	if err != nil {
+		return nil, err
 	}
 	for _, r := range s.Rules {
 		if r.Operation == op {
@@ -190,9 +199,8 @@ func (s ServiceCaller) Invoke(ctx context.Context, req handlers.Request) (handle
 	if req.HandlerKey != "connector.invoke" || req.HandlerVersion != "2" || req.ConnectionID != "" || req.CredentialRef != "" || req.CredentialRevision != 0 {
 		return handlers.Result{}, ErrServiceDenied
 	}
-	var op string
-	fields, ok := serviceObject(req.Input)
-	if !ok || json.Unmarshal(fields["operation"], &op) != nil || op != req.OperationKey {
+	op, err := ParseServiceOperation(req.Input)
+	if err != nil || op != req.OperationKey {
 		return handlers.Result{}, ErrServiceDenied
 	}
 	out, err := s.Call(ctx, req.Input)

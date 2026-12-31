@@ -320,3 +320,19 @@ func TestScheduledAttemptBudget(t *testing.T) {
 	f.attempt(t, 2*time.Second, "failed", "grant_unavailable")
 	f.counts(t, 2, 0, 0)
 }
+
+func TestScheduledInvokeMismatchBeforeGrant(t *testing.T) {
+	f := newScheduledFixture(t, "", true)
+	ctx := t.Context()
+	e, err := f.Queue.ClaimNext(ctx, time.Now(), time.Minute)
+	scheduledOK(t, err)
+	// Both operations are allowed. Pin the mismatch so fingerprint checks
+	// alone cannot reject the attempt.
+	f.b.Input = json.RawMessage(`{"operation":"write"}`)
+	e.Payload = []byte(ServiceBindingFingerprint(f.b))
+	a := scheduledAttempt{worker: &f.ScheduledWorker, execution: e}
+	if got := a.execute(ctx); got != "binding_denied" {
+		t.Fatalf("got %q, want binding_denied", got)
+	}
+	f.counts(t, 0, 0, 0)
+}

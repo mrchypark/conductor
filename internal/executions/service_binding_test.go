@@ -174,3 +174,23 @@ func TestSignedServiceBindings(t *testing.T) {
 		t.Fatal("connection rollback")
 	}
 }
+
+func TestInvokeBindingOperation(t *testing.T) {
+	b := signedTestBinding()
+	b.Handler, b.HandlerVersion, b.ResourceID = "connector.invoke", "2", "connector.invoke@2"
+	b.Source, b.Operation = "", "fetch"
+	b.FunctionHash = b.ContentHash()
+	b.Input = json.RawMessage(`{"operation":"fetch"}`)
+	if !b.valid() {
+		t.Fatal("matching invoke binding rejected")
+	}
+	for _, input := range []string{
+		`{"operation":"other"}`, `{"operation":"fetch","extra":1}`,
+		`{"operation":"other","operation":"fetch"}`, `{"operation":null}`, `{}`,
+	} {
+		b.Input = json.RawMessage(input)
+		if b.valid() {
+			t.Errorf("accepted invalid invoke input %s", input)
+		}
+	}
+}
