@@ -248,3 +248,45 @@ func TestServiceHTTPBindingAndMode(t *testing.T) {
 	}
 	submit(202)
 }
+
+func TestServiceHTTPExpiredReplay(t *testing.T) {
+	h, q, b := serviceHTTPFixture(t)
+	ctx := t.Context()
+	body := strings.ReplaceAll(serviceHTTPBody, "2099-", "2000-")
+	post := func(raw, user string, want int) string {
+		return serviceHTTPCall(t, h, "POST", serviceHTTPPath, raw, user, want)
+	}
+	var req serviceRequest
+	if !req.decode([]byte(body), "ws") {
+		t.Fatal("invalid fixture")
+	}
+	sub, ok := req.submission(b.binding)
+	if !ok {
+		t.Fatal("invalid submission")
+	}
+	post(body, "main", 400)
+	if exists, err := q.HasServiceOccurrence(ctx, sub); err != nil || exists {
+		t.Fatal("expired submission reserved an occurrence", err)
+	}
+	// Seed the original acceptance before the effective deadline without sleeping.
+	first, err := q.Submit(ctx, sub, b.binding.SnapshotGeneration, sub.ScheduledAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal([]byte(post(body, "main", 202)), &result) != nil || result.ID != first.ID {
+		t.Fatal("expired replay did not return the original ID")
+	}
+	post(body, "unknown", 401)
+	post(body, "peer", 403)
+	for _, edit := range [][2]string{{"ws-r", "ws-next"}, {"ws-k", "ws-next"}, {`"a":1`, `"a":3`}, {"01:00:00Z", "02:00:00Z"}, {"00:00:00Z", "00:00:01Z"}} {
+		post(strings.Replace(body, edit[0], edit[1], 1), "main", 409)
+	}
+	if events, err := q.Events(ctx, "ws", "org", "scheduler", first.ID); err != nil || len(events) != 1 {
+		t.Fatal("replay changed event history", err)
+	}
+	b.binding.ExpiresAt = sub.DeadlineAt
+	post(body, "main", 403)
+}

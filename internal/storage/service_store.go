@@ -198,25 +198,29 @@ const activeMode = `(mode='enabled' OR (mode='read_only' AND ?=0))`
 
 func (s *ServiceStore) Submit(ctx context.Context, in ServiceSubmission, snapshot int64, now time.Time) (ServiceExecution, error) {
 	var zero ServiceExecution
-	if in.WorkspaceID == "" || in.OrganizationID == "" || in.Submitter == "" || in.ScheduleID == "" || in.ExecutionRequestID == "" || in.IdempotencyKey == "" || in.BindingRef == "" || in.Fingerprint == "" || in.BindingRevision <= 0 || in.ScheduledAt.IsZero() || !in.DeadlineAt.After(now) || in.MaxAttempts < 1 || snapshot <= 0 || len(in.Payload) == 0 {
+	if in.WorkspaceID == "" || in.OrganizationID == "" || in.Submitter == "" || in.ScheduleID == "" || in.ExecutionRequestID == "" || in.IdempotencyKey == "" || in.BindingRef == "" || in.Fingerprint == "" || in.BindingRevision <= 0 || in.ScheduledAt.IsZero() || in.DeadlineAt.IsZero() || in.MaxAttempts < 1 || snapshot <= 0 || len(in.Payload) == 0 {
 		return zero, ErrServiceBlocked
 	}
-	id, err := opaque()
-	if err != nil {
-		return zero, err
-	}
-	id = "svc_" + id
 	at := serviceTime(in.ScheduledAt)
-	_, err = s.db.Mutate(ctx, "submit service",
-		stm(`INSERT INTO service_occurrences(workspace_id,organization_id,submitter,schedule_id,execution_request_id,idempotency_key,binding_ref,fingerprint,
+	// Expired submissions may replay an existing occurrence, never reserve one.
+	expired := !in.DeadlineAt.After(now)
+	if !expired {
+		id, err := opaque()
+		if err != nil {
+			return zero, err
+		}
+		id = "svc_" + id
+		_, err = s.db.Mutate(ctx, "submit service",
+			stm(`INSERT INTO service_occurrences(workspace_id,organization_id,submitter,schedule_id,execution_request_id,idempotency_key,binding_ref,fingerprint,
  binding_revision,scheduled_at_utc,deadline,max_attempts,is_write,payload,execution_id,status,ready_at)
  SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',? FROM service_control WHERE snapshot_generation=? AND `+activeMode+` ON CONFLICT DO NOTHING`,
-			in.WorkspaceID, in.OrganizationID, in.Submitter, in.ScheduleID, in.ExecutionRequestID, in.IdempotencyKey, in.BindingRef, in.Fingerprint,
-			in.BindingRevision, at, serviceTime(in.DeadlineAt), in.MaxAttempts, boolNum(in.Write), encodeBlob(in.Payload), id, at, snapshot, boolNum(in.Write)),
-		stm(`INSERT INTO service_events(change_id,execution_id,attempt,generation,call_seq,connection_revision,stage,outcome,at_utc)
+				in.WorkspaceID, in.OrganizationID, in.Submitter, in.ScheduleID, in.ExecutionRequestID, in.IdempotencyKey, in.BindingRef, in.Fingerprint,
+				in.BindingRevision, at, serviceTime(in.DeadlineAt), in.MaxAttempts, boolNum(in.Write), encodeBlob(in.Payload), id, at, snapshot, boolNum(in.Write)),
+			stm(`INSERT INTO service_events(change_id,execution_id,attempt,generation,call_seq,connection_revision,stage,outcome,at_utc)
  SELECT execution_id,execution_id,0,0,0,0,'submit','queued',? FROM service_occurrences WHERE execution_id=?`, serviceTime(now), id))
-	if err != nil {
-		return zero, err
+		if err != nil {
+			return zero, err
+		}
 	}
 	e, err := s.get(ctx, `workspace_id=? AND schedule_id=? AND scheduled_at_utc=? AND EXISTS(SELECT 1 FROM service_control WHERE snapshot_generation=? AND `+activeMode+`)`, in.WorkspaceID, in.ScheduleID, at, snapshot, boolNum(in.Write))
 	if errors.Is(err, ErrNotFound) {
@@ -226,6 +230,15 @@ func (s *ServiceStore) Submit(ctx context.Context, in ServiceSubmission, snapsho
 		}
 		if c.SnapshotGeneration != snapshot || !(c.Mode == "enabled" || c.Mode == "read_only" && !in.Write) {
 			return zero, ErrServiceBlocked
+		}
+		if expired {
+			rows, err := s.db.Query(ctx, `SELECT 1 FROM service_occurrences WHERE execution_request_id=? OR (workspace_id=? AND idempotency_key=?) LIMIT 1`, in.ExecutionRequestID, in.WorkspaceID, in.IdempotencyKey)
+			if err != nil {
+				return zero, err
+			}
+			if len(rows) == 0 {
+				return zero, ErrServiceExpired
+			}
 		}
 		return zero, ErrServiceConflict
 	}

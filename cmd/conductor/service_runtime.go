@@ -141,7 +141,7 @@ func (c scheduledConfig) worker(q storage.ServiceQueue, b executions.ServiceBind
 			return nil, err
 		}
 	}
-	grant := &executions.ServiceGrant{ActionID: c.GrantAction, TokenURL: c.Issuer + "/oidc/token", BaseURL: c.GrantURL, ProviderID: c.GrantProvider, Audience: c.GrantAudience, Issuer: c.Issuer, PEPKey: pep, ClientSecrets: secrets, KeyFunc: keys, HTTP: auth}
+	grant := &executions.ServiceGrant{ActionID: c.GrantAction, TokenURL: strings.TrimRight(c.Issuer, "/") + "/oidc/token", BaseURL: c.GrantURL, ProviderID: c.GrantProvider, Audience: c.GrantAudience, Issuer: c.Issuer, PEPKey: pep, ClientSecrets: secrets, KeyFunc: keys, HTTP: auth}
 	caller := func(binding executions.ServiceBinding) (*connectors.ServiceCaller, error) {
 		consumer := binding.Connection.Consumer
 		if consumer.Issuer != c.Issuer {

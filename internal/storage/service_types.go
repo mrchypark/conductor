@@ -7,6 +7,7 @@ import (
 )
 
 var (
+	ErrServiceExpired  = errors.New("service occurrence expired")
 	ErrServiceConflict = errors.New("service occurrence conflict")
 	ErrServiceBlocked  = errors.New("service control blocked")
 	ErrServiceFenced   = errors.New("service lease fenced")

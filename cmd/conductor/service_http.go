@@ -69,7 +69,7 @@ func serviceHTTP(q storage.ServiceQueue, b executions.ServiceBindings, submitter
 			writeError(w, 403, "binding denied")
 			return
 		}
-		sub, ok := req.submission(bind, now)
+		sub, ok := req.submission(bind)
 		if !ok {
 			writeError(w, 400, "invalid occurrence")
 			return
@@ -181,6 +181,8 @@ func serviceHTTPError(w http.ResponseWriter, err error) {
 		writeError(w, 404, "execution not found")
 	case errors.Is(err, executions.ErrServiceDenied):
 		writeError(w, 403, "binding denied")
+	case errors.Is(err, storage.ErrServiceExpired):
+		writeError(w, 400, "invalid occurrence")
 	case errors.Is(err, storage.ErrServiceConflict):
 		writeError(w, 409, "occurrence conflict")
 	default:
@@ -299,7 +301,7 @@ func (a serviceRequest) matchesScope(b executions.ServiceBinding, s ServiceSubmi
 		b.Handler == a.Handler && b.HandlerVersion == a.Version && b.Operation == a.Operation
 }
 
-func (a serviceRequest) submission(b executions.ServiceBinding, now time.Time) (storage.ServiceSubmission, bool) {
+func (a serviceRequest) submission(b executions.ServiceBinding) (storage.ServiceSubmission, bool) {
 	var sub storage.ServiceSubmission
 	at, ok := serviceTime(a.Service.At)
 	deadline, valid := serviceTime(a.Deadline)
@@ -309,9 +311,6 @@ func (a serviceRequest) submission(b executions.ServiceBinding, now time.Time) (
 	effective := at.Add(time.Duration(b.MaxAgeSeconds) * time.Second)
 	if deadline.Before(effective) {
 		effective = deadline
-	}
-	if !effective.After(now) {
-		return sub, false
 	}
 	a.Service.At = at.Format(serviceTimeLayout)
 	a.Deadline = deadline.Format(serviceTimeLayout)
