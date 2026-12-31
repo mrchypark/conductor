@@ -112,10 +112,13 @@ func (s *server) registerFunctionVersion(w http.ResponseWriter, r *http.Request,
 	s.registerHandlerWithKey(w, r, workspaceID, functionID)
 }
 
-func (s *server) listFunctionVersions(w http.ResponseWriter, _ *http.Request, workspaceID, functionID string) {
+func (s *server) listFunctionVersions(w http.ResponseWriter, r *http.Request, workspaceID, functionID string) {
 	if functionID == "" || strings.Contains(functionID, "/") {
 		writeError(w, http.StatusNotFound, "function not found")
 		return
+	}
+	if s.store != nil {
+		_ = syncDynamicHandlers(r.Context(), s.store, s.registry, s.djsRuntime, s.wasmRuntime, s.wasmFetch)
 	}
 	versions := s.registry.ManifestsForFunction(workspaceID, functionID)
 	if len(versions) == 0 {
@@ -130,12 +133,10 @@ func (s *server) deleteFunctionVersion(w http.ResponseWriter, r *http.Request, w
 		writeError(w, http.StatusNotFound, "function version not found")
 		return
 	}
-	if !s.registry.HasScoped(workspaceID, functionID, version) {
-		writeError(w, http.StatusNotFound, "function version not found")
-		return
-	}
+	found := s.registry.HasScoped(workspaceID, functionID, version)
 	if s.store != nil {
 		if rec, err := s.store.GetStarlarkHandler(r.Context(), workspaceID, functionID, version); err == nil {
+			found = true
 			if delErr := s.store.DeleteStarlarkHandler(r.Context(), workspaceID, functionID, version, rec.SourceHash); delErr != nil {
 				writeError(w, http.StatusInternalServerError, "failed to delete starlark function version")
 				return
@@ -145,6 +146,7 @@ func (s *server) deleteFunctionVersion(w http.ResponseWriter, r *http.Request, w
 			return
 		}
 		if rec, err := s.store.GetDJSHandler(r.Context(), workspaceID, functionID, version); err == nil {
+			found = true
 			if delErr := s.store.DeleteDJSHandler(r.Context(), workspaceID, functionID, version, rec.SourceHash); delErr != nil {
 				writeError(w, http.StatusInternalServerError, "failed to delete djs function version")
 				return
@@ -154,6 +156,7 @@ func (s *server) deleteFunctionVersion(w http.ResponseWriter, r *http.Request, w
 			return
 		}
 		if rec, err := s.store.GetWASMHandler(r.Context(), workspaceID, functionID, version); err == nil {
+			found = true
 			if delErr := s.store.DeleteWASMHandler(r.Context(), workspaceID, functionID, version, rec.ManifestDigest); delErr != nil {
 				writeError(w, http.StatusInternalServerError, "failed to delete wasm function version")
 				return
@@ -163,16 +166,20 @@ func (s *server) deleteFunctionVersion(w http.ResponseWriter, r *http.Request, w
 			return
 		}
 	}
+	if !found {
+		writeError(w, http.StatusNotFound, "function version not found")
+		return
+	}
 	s.registry.UnregisterScoped(workspaceID, functionID, version)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *server) getFunctionVersion(w http.ResponseWriter, _ *http.Request, workspaceID, functionID, version string) {
+func (s *server) getFunctionVersion(w http.ResponseWriter, r *http.Request, workspaceID, functionID, version string) {
 	if functionID == "" || version == "" || strings.Contains(functionID, "/") || strings.Contains(version, "/") {
 		writeError(w, http.StatusNotFound, "function version not found")
 		return
 	}
-	handler, err := s.registry.ResolveScoped(workspaceID, functionID, version)
+	handler, err := s.registry.ResolveScopedContext(r.Context(), workspaceID, functionID, version)
 	if err != nil {
 		if errors.Is(err, handlers.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "function version not found")

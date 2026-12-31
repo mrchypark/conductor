@@ -631,7 +631,7 @@ func (s *Service) executeClaim(ctx context.Context, request ExecutionRequest, le
 	defer untrack()
 	stopHB := s.startLeaseHeartbeat(ctx, lease, leaseTTL, cancelCall)
 	defer stopHB()
-	handler, err := s.registry.ResolveScoped(request.WorkspaceID, request.HandlerKey, request.HandlerVersion)
+	handler, err := s.registry.ResolveScopedContext(ctx, request.WorkspaceID, request.HandlerKey, request.HandlerVersion)
 	if err != nil {
 		_, err = s.finishLease(ctx, lease, lease.ExecutionID, nil, &handlers.Error{Class: "handler_not_found", Message: err.Error()}, lease.AttemptNumber)
 		return err
@@ -728,7 +728,7 @@ func (s *Service) SubmitAndExecute(ctx context.Context, request ExecutionRequest
 	if !request.ExpiresAt.IsZero() && !time.Now().UTC().Before(request.ExpiresAt) {
 		return Execution{}, &handlers.Error{Class: "auth_expired", Message: "credential or execution expires_at has already passed"}
 	}
-	handler, resolveErr := s.registry.ResolveScoped(request.WorkspaceID, request.HandlerKey, request.HandlerVersion)
+	handler, resolveErr := s.registry.ResolveScopedContext(ctx, request.WorkspaceID, request.HandlerKey, request.HandlerVersion)
 	leaseTTL := request.Timeout
 	if leaseTTL <= 0 && resolveErr == nil && handler.Manifest().DefaultTimeout > 0 {
 		seconds := handler.Manifest().DefaultTimeout

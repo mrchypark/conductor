@@ -26,6 +26,30 @@ import (
 	"github.com/mrchypark/conductor/internal/storage"
 )
 
+func buildStarlarkHandler(record storage.StarlarkHandlerRecord) (handlers.Handler, error) {
+	sourceHash := fmt.Sprintf("%x", sha256.Sum256(record.Source))
+	if sourceHash != record.SourceHash {
+		return nil, fmt.Errorf("starlark handler %s/%s@%s source hash mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
+	}
+	var manifest handlers.Manifest
+	if err := json.Unmarshal(record.ManifestJSON, &manifest); err != nil {
+		return nil, fmt.Errorf("starlark handler %s/%s@%s manifest: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+	}
+	if manifest.Key != record.HandlerKey || manifest.Version != record.Version {
+		return nil, fmt.Errorf("starlark handler %s/%s@%s manifest identity mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
+	}
+	handler, err := handlers.NewStarlarkHandler(handlers.StarlarkSpec{
+		Manifest:   manifest,
+		Source:     record.Source,
+		MaxSteps:   record.MaxSteps,
+		SourceHash: record.SourceHash,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("starlark handler %s/%s@%s: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+	}
+	return handler, nil
+}
+
 func loadStarlarkHandlers(ctx context.Context, store *storage.Store, registry *handlers.Registry) error {
 	if store == nil {
 		return nil
@@ -35,31 +59,42 @@ func loadStarlarkHandlers(ctx context.Context, store *storage.Store, registry *h
 		return err
 	}
 	for _, record := range records {
-		sourceHash := fmt.Sprintf("%x", sha256.Sum256(record.Source))
-		if sourceHash != record.SourceHash {
-			return fmt.Errorf("starlark handler %s/%s@%s source hash mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
-		}
-		var manifest handlers.Manifest
-		if err := json.Unmarshal(record.ManifestJSON, &manifest); err != nil {
-			return fmt.Errorf("starlark handler %s/%s@%s manifest: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
-		}
-		if manifest.Key != record.HandlerKey || manifest.Version != record.Version {
-			return fmt.Errorf("starlark handler %s/%s@%s manifest identity mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
-		}
-		handler, err := handlers.NewStarlarkHandler(handlers.StarlarkSpec{
-			Manifest:   manifest,
-			Source:     record.Source,
-			MaxSteps:   record.MaxSteps,
-			SourceHash: record.SourceHash,
-		})
+		handler, err := buildStarlarkHandler(record)
 		if err != nil {
-			return fmt.Errorf("starlark handler %s/%s@%s: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+			return err
 		}
 		if err := registry.RegisterScoped(record.WorkspaceID, handler); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func buildDJSHandler(ctx context.Context, record storage.DJSHandlerRecord, runtime *handlers.DJSRuntime) (handlers.Handler, error) {
+	if runtime == nil {
+		return nil, fmt.Errorf("djs runtime unavailable for %s/%s@%s", record.WorkspaceID, record.HandlerKey, record.Version)
+	}
+	sourceHash := fmt.Sprintf("%x", sha256.Sum256(record.Source))
+	if sourceHash != record.SourceHash {
+		return nil, fmt.Errorf("djs handler %s/%s@%s source hash mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
+	}
+	var manifest handlers.Manifest
+	if err := json.Unmarshal(record.ManifestJSON, &manifest); err != nil {
+		return nil, fmt.Errorf("djs handler %s/%s@%s manifest: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+	}
+	if manifest.Key != record.HandlerKey || manifest.Version != record.Version {
+		return nil, fmt.Errorf("djs handler %s/%s@%s manifest identity mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
+	}
+	handler, err := runtime.NewHandler(ctx, handlers.DJSSpec{
+		Manifest:   manifest,
+		Source:     record.Source,
+		MaxFuel:    record.MaxFuel,
+		SourceHash: record.SourceHash,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("djs handler %s/%s@%s: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+	}
+	return handler, nil
 }
 
 func loadDJSHandlers(ctx context.Context, store *storage.Store, registry *handlers.Registry, runtime *handlers.DJSRuntime) error {
@@ -71,31 +106,46 @@ func loadDJSHandlers(ctx context.Context, store *storage.Store, registry *handle
 		return err
 	}
 	for _, record := range records {
-		sourceHash := fmt.Sprintf("%x", sha256.Sum256(record.Source))
-		if sourceHash != record.SourceHash {
-			return fmt.Errorf("djs handler %s/%s@%s source hash mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
-		}
-		var manifest handlers.Manifest
-		if err := json.Unmarshal(record.ManifestJSON, &manifest); err != nil {
-			return fmt.Errorf("djs handler %s/%s@%s manifest: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
-		}
-		if manifest.Key != record.HandlerKey || manifest.Version != record.Version {
-			return fmt.Errorf("djs handler %s/%s@%s manifest identity mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
-		}
-		handler, err := runtime.NewHandler(ctx, handlers.DJSSpec{
-			Manifest:   manifest,
-			Source:     record.Source,
-			MaxFuel:    record.MaxFuel,
-			SourceHash: record.SourceHash,
-		})
+		handler, err := buildDJSHandler(ctx, record, runtime)
 		if err != nil {
-			return fmt.Errorf("djs handler %s/%s@%s: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+			return err
 		}
 		if err := registry.RegisterScoped(record.WorkspaceID, handler); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func buildWASMHandler(record storage.WASMHandlerRecord, runtime *handlers.WASMRuntime, fetch wasmArtifactFetcher) (handlers.Handler, error) {
+	if runtime == nil || fetch == nil {
+		return nil, fmt.Errorf("wasm runtime unavailable for %s/%s@%s", record.WorkspaceID, record.HandlerKey, record.Version)
+	}
+	if record.RuntimeABI != handlers.WASMRuntimeABI && record.RuntimeABI != handlers.WASMRuntimeABIV2 {
+		return nil, fmt.Errorf("wasm handler %s/%s@%s uses unsupported ABI %q", record.WorkspaceID, record.HandlerKey, record.Version, record.RuntimeABI)
+	}
+	var manifest handlers.Manifest
+	if err := json.Unmarshal(record.ManifestJSON, &manifest); err != nil {
+		return nil, fmt.Errorf("wasm handler %s/%s@%s manifest: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+	}
+	if manifest.Key != record.HandlerKey || manifest.Version != record.Version {
+		return nil, fmt.Errorf("wasm handler %s/%s@%s manifest identity mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
+	}
+	loader := func(loadCtx context.Context) ([]byte, error) {
+		artifact, err := fetch(loadCtx, record.ArtifactRef)
+		if err != nil {
+			return nil, err
+		}
+		if artifact.ManifestDigest != record.ManifestDigest || artifact.BlobDigest != record.BlobDigest || artifact.Size != record.ArtifactSize {
+			return nil, &handlers.Error{Class: "wasm_invalid", Message: "wasm artifact does not match registered identity"}
+		}
+		return artifact.Bytes, nil
+	}
+	handler, err := runtime.NewLazyHandler(handlers.WASMSpec{Manifest: manifest, ABI: record.RuntimeABI, Load: loader})
+	if err != nil {
+		return nil, fmt.Errorf("wasm handler %s/%s@%s: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+	}
+	return handler, nil
 }
 
 func loadWASMHandlers(ctx context.Context, store *storage.Store, registry *handlers.Registry, runtime *handlers.WASMRuntime, fetch wasmArtifactFetcher) error {
@@ -107,34 +157,95 @@ func loadWASMHandlers(ctx context.Context, store *storage.Store, registry *handl
 		return err
 	}
 	for _, record := range records {
-		if record.RuntimeABI != handlers.WASMRuntimeABI && record.RuntimeABI != handlers.WASMRuntimeABIV2 {
-			return fmt.Errorf("wasm handler %s/%s@%s uses unsupported ABI %q", record.WorkspaceID, record.HandlerKey, record.Version, record.RuntimeABI)
-		}
-		var manifest handlers.Manifest
-		if err := json.Unmarshal(record.ManifestJSON, &manifest); err != nil {
-			return fmt.Errorf("wasm handler %s/%s@%s manifest: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
-		}
-		if manifest.Key != record.HandlerKey || manifest.Version != record.Version {
-			return fmt.Errorf("wasm handler %s/%s@%s manifest identity mismatch", record.WorkspaceID, record.HandlerKey, record.Version)
-		}
-		loader := func(loadCtx context.Context) ([]byte, error) {
-			artifact, err := fetch(loadCtx, record.ArtifactRef)
-			if err != nil {
-				return nil, err
-			}
-			if artifact.ManifestDigest != record.ManifestDigest || artifact.BlobDigest != record.BlobDigest || artifact.Size != record.ArtifactSize {
-				return nil, &handlers.Error{Class: "wasm_invalid", Message: "wasm artifact does not match registered identity"}
-			}
-			return artifact.Bytes, nil
-		}
-		handler, err := runtime.NewLazyHandler(handlers.WASMSpec{Manifest: manifest, ABI: record.RuntimeABI, Load: loader})
+		handler, err := buildWASMHandler(record, runtime, fetch)
 		if err != nil {
-			return fmt.Errorf("wasm handler %s/%s@%s: %w", record.WorkspaceID, record.HandlerKey, record.Version, err)
+			return err
 		}
 		if err := registry.RegisterScoped(record.WorkspaceID, handler); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// scopedHandlerLoader returns a lazy DB loader for workspace-scoped dynamic
+// handlers so HA follower replicas resolve handlers registered on any peer.
+func scopedHandlerLoader(store *storage.Store, djsRuntime *handlers.DJSRuntime, wasmRuntime *handlers.WASMRuntime, wasmFetch wasmArtifactFetcher) handlers.ScopedLoader {
+	return func(ctx context.Context, workspaceID, handlerKey, version string) (handlers.Handler, error) {
+		if store == nil || workspaceID == "" {
+			return nil, handlers.ErrNotFound
+		}
+		if rec, err := store.GetStarlarkHandler(ctx, workspaceID, handlerKey, version); err == nil {
+			return buildStarlarkHandler(rec)
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			return nil, err
+		}
+		if djsRuntime != nil {
+			if rec, err := store.GetDJSHandler(ctx, workspaceID, handlerKey, version); err == nil {
+				return buildDJSHandler(ctx, rec, djsRuntime)
+			} else if !errors.Is(err, storage.ErrNotFound) {
+				return nil, err
+			}
+		}
+		if wasmRuntime != nil && wasmFetch != nil {
+			if rec, err := store.GetWASMHandler(ctx, workspaceID, handlerKey, version); err == nil {
+				return buildWASMHandler(rec, wasmRuntime, wasmFetch)
+			} else if !errors.Is(err, storage.ErrNotFound) {
+				return nil, err
+			}
+		}
+		return nil, handlers.ErrNotFound
+	}
+}
+
+// syncDynamicHandlers reconciles the local registry cache against durable
+// storage, registering new versions and pruning deleted ones across HA peers.
+func syncDynamicHandlers(ctx context.Context, store *storage.Store, registry *handlers.Registry, djsRuntime *handlers.DJSRuntime, wasmRuntime *handlers.WASMRuntime, wasmFetch wasmArtifactFetcher) error {
+	if store == nil || registry == nil {
+		return nil
+	}
+	live := make(map[string]bool)
+	starlarks, err := store.ListStarlarkHandlers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rec := range starlarks {
+		live[handlers.ScopedKey(rec.WorkspaceID, rec.HandlerKey, rec.Version)] = true
+		if !registry.HasScoped(rec.WorkspaceID, rec.HandlerKey, rec.Version) {
+			if h, err := buildStarlarkHandler(rec); err == nil {
+				_ = registry.RegisterScoped(rec.WorkspaceID, h)
+			}
+		}
+	}
+	if djsRuntime != nil {
+		djsList, err := store.ListDJSHandlers(ctx)
+		if err != nil {
+			return err
+		}
+		for _, rec := range djsList {
+			live[handlers.ScopedKey(rec.WorkspaceID, rec.HandlerKey, rec.Version)] = true
+			if !registry.HasScoped(rec.WorkspaceID, rec.HandlerKey, rec.Version) {
+				if h, err := buildDJSHandler(ctx, rec, djsRuntime); err == nil {
+					_ = registry.RegisterScoped(rec.WorkspaceID, h)
+				}
+			}
+		}
+	}
+	if wasmRuntime != nil && wasmFetch != nil {
+		wasmList, err := store.ListWASMHandlers(ctx)
+		if err != nil {
+			return err
+		}
+		for _, rec := range wasmList {
+			live[handlers.ScopedKey(rec.WorkspaceID, rec.HandlerKey, rec.Version)] = true
+			if !registry.HasScoped(rec.WorkspaceID, rec.HandlerKey, rec.Version) {
+				if h, err := buildWASMHandler(rec, wasmRuntime, wasmFetch); err == nil {
+					_ = registry.RegisterScoped(rec.WorkspaceID, h)
+				}
+			}
+		}
+	}
+	registry.PruneScoped(live)
 	return nil
 }
 
@@ -249,6 +360,7 @@ func run(addr, dsn string) (err error) {
 	if err := bento.RegisterHandlers(registry); err != nil {
 		return err
 	}
+	registry.SetScopedLoader(scopedHandlerLoader(store, djsRuntime, wasmRuntime, wasmFetch))
 	if err := loadStarlarkHandlers(startup, store, registry); err != nil {
 		return err
 	}
@@ -365,7 +477,31 @@ func run(addr, dsn string) (err error) {
 	}()
 
 	done := startExecutionProcessing(workerCtx, service, store, os.Getenv("CONDUCTOR_WORKER_ID"), 250*time.Millisecond)
-	defer func() { stopWorker(); <-done }()
+	handlerSyncDone := make(chan struct{})
+	defer func() { stopWorker(); <-done; <-handlerSyncDone }()
+	go func() {
+		defer close(handlerSyncDone)
+		ch, cancelWatch, err := store.Persistence().WatchTables("starlark_handlers", "djs_handlers", "wasm_handlers")
+		if err != nil {
+			return
+		}
+		defer cancelWatch()
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			case _, ok := <-ch:
+				if !ok {
+					return
+				}
+				syncCtx, cancelSync := context.WithTimeout(workerCtx, 10*time.Second)
+				if err := syncDynamicHandlers(syncCtx, store, registry, djsRuntime, wasmRuntime, wasmFetch); err != nil && workerCtx.Err() == nil {
+					log.Printf("sync dynamic handlers: %v", err)
+				}
+				cancelSync()
+			}
+		}
+	}()
 	log.Printf("conductor listening on %s with %d connector providers", addr, len(catalog.Names()))
 	srv := newServer(service, registry, catalog)
 	srv.store = store

@@ -142,12 +142,18 @@ func (s *server) serveWorkspace(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && subPath == "/handlers/wasm":
 		s.registerWASMUploadHandler(w, r, workspaceID)
 	case r.Method == http.MethodGet && subPath == "/handlers":
+		if s.store != nil {
+			_ = syncDynamicHandlers(r.Context(), s.store, s.registry, s.djsRuntime, s.wasmRuntime, s.wasmFetch)
+		}
 		writeJSON(w, http.StatusOK, s.registry.ManifestsForWorkspace(workspaceID))
 	case r.Method == http.MethodGet && subPath == "/handlers/definition":
 		s.getHandlerDefinition(w, r, workspaceID)
 	case r.Method == http.MethodPost && subPath == "/functions":
 		s.registerHandler(w, r, workspaceID)
 	case r.Method == http.MethodGet && subPath == "/functions":
+		if s.store != nil {
+			_ = syncDynamicHandlers(r.Context(), s.store, s.registry, s.djsRuntime, s.wasmRuntime, s.wasmFetch)
+		}
 		writeJSON(w, http.StatusOK, s.registry.ManifestsForWorkspace(workspaceID))
 	case r.Method == http.MethodPost && strings.HasPrefix(subPath, "/functions/") && strings.HasSuffix(subPath, "/versions"):
 		id := strings.TrimSuffix(strings.TrimPrefix(subPath, "/functions/"), "/versions")

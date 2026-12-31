@@ -139,17 +139,35 @@ func (h *FuncHandler) Execute(ctx context.Context, req Request) (Result, error) 
 	return h.fn(ctx, req)
 }
 
+// ScopedLoader resolves a workspace-scoped handler from durable storage on cache miss.
+// Returning ErrNotFound indicates the handler version does not exist.
+type ScopedLoader func(ctx context.Context, workspaceID, handlerKey, version string) (Handler, error)
+
 type Registry struct {
 	mu       sync.RWMutex
 	handlers map[string]Handler
+	loader   ScopedLoader
 }
 
 func NewRegistry() *Registry { return &Registry{handlers: make(map[string]Handler)} }
 
+// SetScopedLoader configures an optional lazy loader invoked when ResolveScoped
+// misses the in-memory cache for a workspace-scoped handler.
+func (r *Registry) SetScopedLoader(loader ScopedLoader) {
+	r.mu.Lock()
+	r.loader = loader
+	r.mu.Unlock()
+}
+
 func key(manifest Manifest) string { return manifest.Key + "@" + manifest.Version }
 
-func scopedKey(workspaceID, handlerKey, version string) string {
+// ScopedKey formats the canonical in-memory key for a workspace-scoped handler.
+func ScopedKey(workspaceID, handlerKey, version string) string {
 	return workspaceID + ":" + handlerKey + "@" + version
+}
+
+func scopedKey(workspaceID, handlerKey, version string) string {
+	return ScopedKey(workspaceID, handlerKey, version)
 }
 
 func (r *Registry) Register(h Handler) error {
@@ -192,12 +210,36 @@ func (r *Registry) UnregisterScoped(workspaceID, handlerKey, version string) boo
 	return true
 }
 
+// PruneScoped removes cached workspace-scoped handlers whose ScopedKey is not
+// present in liveKeys. Global built-in handlers (workspaceID == "") are untouched.
+func (r *Registry) PruneScoped(liveKeys map[string]bool) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	removed := 0
+	for k := range r.handlers {
+		if len(k) > 0 && k[0] == ':' {
+			continue
+		}
+		if !liveKeys[k] {
+			delete(r.handlers, k)
+			removed++
+		}
+	}
+	return removed
+}
+
 func (r *Registry) Resolve(handlerKey, version string) (Handler, error) {
 	return r.ResolveScoped("", handlerKey, version)
 }
 
 // ResolveScoped resolves a handler for workspaceID, falling back to global ("") built-ins.
+// On cache miss for a non-empty workspaceID, the configured ScopedLoader (if any) is queried.
 func (r *Registry) ResolveScoped(workspaceID, handlerKey, version string) (Handler, error) {
+	return r.ResolveScopedContext(context.Background(), workspaceID, handlerKey, version)
+}
+
+// ResolveScopedContext is like ResolveScoped but forwards ctx to the ScopedLoader on cache miss.
+func (r *Registry) ResolveScopedContext(ctx context.Context, workspaceID, handlerKey, version string) (Handler, error) {
 	r.mu.RLock()
 	if workspaceID != "" {
 		if h, ok := r.handlers[scopedKey(workspaceID, handlerKey, version)]; ok {
@@ -205,12 +247,40 @@ func (r *Registry) ResolveScoped(workspaceID, handlerKey, version string) (Handl
 			return h, nil
 		}
 	}
-	h, ok := r.handlers[scopedKey("", handlerKey, version)]
-	r.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("%w: %s@%s", ErrNotFound, handlerKey, version)
+	if h, ok := r.handlers[scopedKey("", handlerKey, version)]; ok {
+		r.mu.RUnlock()
+		return h, nil
 	}
-	return h, nil
+	loader := r.loader
+	r.mu.RUnlock()
+
+	if workspaceID != "" && loader != nil {
+		loadCtx := ctx
+		var cancel context.CancelFunc
+		if loadCtx == nil {
+			loadCtx = context.Background()
+		}
+		if _, hasDeadline := loadCtx.Deadline(); !hasDeadline {
+			loadCtx, cancel = context.WithTimeout(loadCtx, 5*time.Second)
+			defer cancel()
+		}
+		loaded, err := loader(loadCtx, workspaceID, handlerKey, version)
+		if err == nil && loaded != nil {
+			k := scopedKey(workspaceID, handlerKey, version)
+			r.mu.Lock()
+			if existing, ok := r.handlers[k]; ok {
+				r.mu.Unlock()
+				return existing, nil
+			}
+			r.handlers[k] = loaded
+			r.mu.Unlock()
+			return loaded, nil
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("%w: %s@%s", ErrNotFound, handlerKey, version)
 }
 
 func (r *Registry) Manifests() []Manifest {
