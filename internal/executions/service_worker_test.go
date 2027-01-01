@@ -294,7 +294,9 @@ func TestScheduledCancelInFlight(t *testing.T) {
 
 func TestScheduledDrain(t *testing.T) {
 	f := newScheduledFixture(t, scheduledReads, false)
-	f.onDelivery = func(ctx context.Context) {
+	f.onDelivery = func(context.Context) {
+		// Draining cancels the delivery, not the independent admin request.
+		ctx := t.Context()
 		control, err := f.Queue.Control(ctx)
 		scheduledOK(t, err)
 		scheduledOK(t, f.Queue.SetMode(ctx, control.Generation, "draining", time.Now()))
