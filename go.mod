@@ -8,7 +8,7 @@ require (
 	github.com/go-json-experiment/json v1.27.2
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/mrchypark/gowid-go-sdk v0.1.0
-	github.com/mrchypark/rhiza v0.55.1
+	github.com/mrchypark/rhiza v0.57.0
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/tetratelabs/wazero v1.12.0
