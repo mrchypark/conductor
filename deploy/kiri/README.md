@@ -1,13 +1,22 @@
-# Kiri: Conductor / Rhiza v0.55.1 Embedded NoPVC
+# Kiri: Conductor / Rhiza Core v0.57.0 Embedded NoPVC
 
-Use a fresh, isolated namespace only. The v0.55.1 linux/arm64 and amd64 release
+Use a fresh, isolated namespace only. The operator v0.1.8 linux/arm64 and amd64 OCI index
 is pinned in runtime.json at
-`sha256:811b7baefc09d3bcb925eddc803a0ae8cf1c1163d32be565563b559a35053961`. Operator and init share
+`sha256:0925789631914b6eb31e2230c8fc27026bf34d0bdf28edaa0385de3811c687db`. Operator and init share
 that digest. The immutable runtime Secret pins top-level `WriterImage` to
 the exact Conductor OCI digest. No SQLSecret, SQL proxy or second listener.
 
-Require matching v0.55.1 `cluster-crd.yaml` and Go module for deployment. Verify the OCI index
-with `docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.55.1`.
+Use the Core v0.57.0 Go module and the v1alpha2 RhizaCluster CRD from
+operator chart 0.1.8 (appVersion v0.1.8, chart manifest
+`sha256:6bb20fafde0f0ec8ddb17b0843eda6d64c786df6bf4c409378592a958d30cff2`).
+The script runs its own operator Pod; it does not install the chart or CRD.
+Inspect the releases without contacting a cluster:
+
+```sh
+docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.1.8
+helm show chart oci://ghcr.io/mrchypark/charts/rhiza-operator --version 0.1.8
+```
+
 Static checks do not establish live HA or DR; historical results below retain their original versions.
 
 Conductor must use managedruntime.OpenFromEnvironment and wrap its own
