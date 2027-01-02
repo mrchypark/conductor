@@ -309,18 +309,18 @@ while :; do
 done
 verify_rhiza "$tmp/green-voters.json"
 live_pods=$(jq -er '.items[] | select(.metadata.deletionTimestamp==null) | .metadata.name' "$tmp/green-voters.json")
+printf "%s\n" sync queued >"$tmp/readback-ids"
+cat "$tmp/live-ids" >>"$tmp/readback-ids"
 for pod in $live_pods; do
     echo "green voter $pod"
     forward "$pod" 8080
-    verify sync
-    verify queued
     while IFS= read -r live_id; do
         verify "$live_id"
         http -H "$workspace" "$base$endpoint/exec_$live_id/events" -o "$tmp/live-events"
         jq -e --arg id "exec_$live_id" 'all(.[]; .execution_id==$id) and
             (map(.event_type)|sort)==["execution.requested","execution.started","execution.succeeded"]' \
             "$tmp/live-events" >/dev/null || { echo "unexpected events: $pod $live_id" >&2; exit 1; }
-    done <"$tmp/live-ids"
+    done <"$tmp/readback-ids"
     disconnect
 done
 live_no_handoff
@@ -359,5 +359,5 @@ jq -e --slurpfile verified "$tmp/green-voters.json" '
     def voters: [.items[] | select(.metadata.deletionTimestamp==null) | .metadata.uid] | sort;
     voters == ($verified[0] | voters)' "$tmp/green-final.json" >/dev/null ||
     { echo 'Green voter UIDs changed since result verification' >&2; exit 1; }
-echo "LiveBlueGreen: Service $service_uid $live_ip $source_uid/0 -> $live_target/$live_generation, $(wc -l <"$tmp/live-ids") writes on three voters"
+echo "LiveBlueGreen: Service $service_uid $live_ip $source_uid/0 -> $live_target/$live_generation, $(wc -l <"$tmp/readback-ids") writes on three voters"
 exit 0

@@ -134,7 +134,7 @@ UID and current image, then sets `rhiza.mrchypark.dev/upgrade-strategy` to
 image config label and digest but reuses the application layers. This
 tests routing and handoff, not binary or schema compatibility.
 
-Require all four checks before declaring completion:
+Require all five checks before declaring completion:
 
 1. Match a successful POST to its random `X-Conductor-Handoff-Probe` hash.
    On the same Blue Pod, server receipt must follow successful drain and
@@ -156,7 +156,7 @@ Require all four checks before declaring completion:
    and actual absence of both Blue objects from the unfiltered namespace
    list. Green must retain its Deployment, PDB and three verified voter
    UIDs, with 3/3 replicas Ready and the Service still routing to Green.
-5. After cleanup, read every result and exactly one requested, started and
+5. After cleanup, include the initial sync and queued IDs. Read every result and exactly one requested, started and
    succeeded event per execution on each Green voter. Repeat the endpoint
    and voter identity checks after these reads.
 
