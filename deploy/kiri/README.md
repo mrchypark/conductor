@@ -74,7 +74,9 @@ credentials. This is not a cloud-provider contract suite or a durable backup.
   conductor Service (`rhiza.mrchypark.dev/embedded-guard-armed`), then triggers
   quorum loss via Chaos Mesh pod-kill on two named voters. A temporary
   namespace Pod quota blocks replacements until the recovery CR exists and
-  the two voters have been absent for at least 60 seconds. The quota is
+  the two voters have been absent for the configured failure grace interval
+  (60 seconds). This is a hold time, not a check of when the operator
+  first created the target. The quota is
   then removed to allow target scheduling. The test checks injection records and
   loss of readiness on the live survivor, then checks the same Service UID switches to a
   new cluster UID at generation zero. It checks ready EndpointSlice members,
@@ -86,8 +88,11 @@ credentials. This is not a cloud-provider contract suite or a durable backup.
 Exit 0 means the selected checks passed, 1 (or another tool error) is failure,
 2 denotes unavailable capability or incomplete recovery evidence. On exit
 the script stops its own forwards, deletes its namespace and checks absence.
-Cleanup uses UID preconditions and bounded retries. If the API remains down,
-check the reported namespace and labeled resources after recovery. Run
+Cleanup uses UID preconditions and bounded retries. An unknown create
+result is not authority to delete by label. If the API remains down or a
+UID cannot be confirmed, check the reported namespace and labeled resources
+after recovery. Use a trusted local cluster: the test assumes other admins
+are not concurrently replacing its resources. Run
 `sh scripts/test-kiri-cleanup.sh` for the offline cleanup checks.
 
 ## Embedded GuardOnly verification — 2026-12-17 KST

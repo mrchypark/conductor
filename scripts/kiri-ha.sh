@@ -28,10 +28,10 @@ create_uid() {
     ' "$tmp/raw.json" >"$tmp/owned.json" || return 1
     # Persist the intent before sending the request, including across signals
     # between command substitution and assignment in the parent shell.
-    mv "$tmp/owned.json" "$tmp/pending.json" || return 1
     if [ "$1" != namespace ]; then
         require_namespace || return 1
     fi
+    mv "$tmp/owned.json" "$tmp/pending.json" || return 1
     if uid=$(bounded create -f "$tmp/pending.json" -o jsonpath='{.metadata.uid}' 2>"$tmp/create.err") && [ -n "$uid" ]; then
         printf '%s\n' "$uid"
         return
@@ -44,16 +44,7 @@ create_uid() {
         rm "$tmp/pending.json"
         return 1
     fi
-    # A failed response does not imply a failed creation. Never adopt by name.
-    for retry in 1 2 3; do
-        if uid=$(bounded get -f "$tmp/pending.json" -o json |
-            jq -er --arg run "$run_id" 'select(.metadata.labels["conductor-proof-run"]==$run) |
-                .metadata.uid | select(length>0)'); then
-            printf '%s\n' "$uid"
-            return
-        fi
-        sleep "$retry"
-    done
+    # A label identifies candidates, not the original UID. Never adopt them.
     echo "Create unconfirmed for $ns ($1); check label conductor-proof-run=$run_id" >&2
     return 1
 }
@@ -66,26 +57,9 @@ require_namespace() {
 }
 recover_pending() {
     [ -f "$tmp/pending.json" ] || return 0
-    for attempt in 1 2 3; do
-        if recovered=$(bounded get -f "$tmp/pending.json" -o json |
-            jq -er --arg run "$run_id" 'select(.metadata.labels["conductor-proof-run"]==$run) |
-                .metadata.uid | select(length>0)'); then
-            case $(jq -r .kind "$tmp/pending.json") in
-                Namespace) known=${ns_uid:=$recovered} ;;
-                ClusterRole) known=${role_uid:=$recovered} ;;
-                ClusterRoleBinding) known=${binding_uid:=$recovered} ;;
-                ResourceQuota) known=${quota_uid:=$recovered} ;;
-                PodChaos) known=${experiment_uid:=$recovered} ;;
-                *) return 1 ;;
-            esac
-            if [ "$known" != "$recovered" ]; then
-                echo "UID changed during creation in $ns; retaining namespace" >&2
-                return 1
-            fi
-            return 0
-        fi
-        sleep "$attempt"
-    done
+    # Retain an uncertain namespace. A later GET cannot prove which UID
+    # was originally created, even when a replacement copied all labels.
+    bounded get -f "$tmp/pending.json" -o name >&2 || :
     echo "Unresolved creation in $ns: check conductor-proof-run=$run_id; retaining namespace" >&2
     return 1
 }
@@ -153,13 +127,58 @@ check_survivor() {
          .container==$old[0][$survivor].container and .image==$old[0][$survivor].image)' "$tmp/current" >/dev/null
 }
 start_isolated() {
+    verify_isolated_rbac() {
+        require_namespace || return 1
+        for resource in "$@"; do
+            case "$resource" in
+                ClusterRole) expected_uid=$role_uid ;;
+                ClusterRoleBinding) expected_uid=$binding_uid ;;
+                *) return 1 ;;
+            esac
+            bounded get "$resource" "$ns" -o json >"$tmp/rbac.json" || return 1
+            jq -se --arg kind "$resource" --arg uid "$expected_uid" --arg run "$run_id" \
+                --arg ns "$ns" --arg owner "$ns_uid" '
+                length==1 and (.[0] |
+                    .apiVersion=="rbac.authorization.k8s.io/v1" and .kind==$kind and
+                    $uid!="" and .metadata.uid==$uid and .metadata.name==$ns and
+                    .metadata.deletionTimestamp==null and .metadata.labels["conductor-proof-run"]==$run and
+                    .metadata.ownerReferences==[{apiVersion:"v1",kind:"Namespace",name:$ns,uid:$owner}] and
+                    if $kind=="ClusterRole" then
+                        .aggregationRule==null and
+                        (.rules | map(.verbs |= sort))==[{apiGroups:["chaos-mesh.org"],
+                            resources:["remoteclusters"],verbs:["get","list","watch"]}]
+                    else
+                        .roleRef=={apiGroup:"rbac.authorization.k8s.io",kind:"ClusterRole",name:$ns} and
+                        .subjects==[{kind:"ServiceAccount",name:"chaos-local",namespace:$ns}]
+                    end)
+            ' "$tmp/rbac.json" >/dev/null ||
+                { echo "Unexpected $resource: $ns" >&2; return 1; }
+        done
+    }
+
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$tmp/key" -out "$tmp/crt" -subj /CN=localhost 2>/dev/null
     kc create secret tls chaos-tls --cert="$tmp/crt" --key="$tmp/key"
-    role_uid=$(create_uid clusterrole "$ns" --verb=get,list,watch --resource=remoteclusters.chaos-mesh.org)
-    rm "$tmp/pending.json"
-    binding_uid=$(create_uid clusterrolebinding "$ns" --clusterrole="$ns" --serviceaccount="$ns:chaos-local")
-    rm "$tmp/pending.json"
-    sed "s/NS_ID/$ns/g;s/VICTIM/$1/g;s/verbs: \[delete\]/verbs: [$2]/g" "$dir/chaos.yaml" | kc create -f -
+    role_uid=$(create_uid clusterrole "$ns" --verb=get,list,watch --resource=remoteclusters.chaos-mesh.org) || return 1
+    rm "$tmp/pending.json" || return 1
+    verify_isolated_rbac ClusterRole || return 1
+    binding_uid=$(create_uid clusterrolebinding "$ns" --clusterrole="$ns" --serviceaccount="$ns:chaos-local") || return 1
+    rm "$tmp/pending.json" || return 1
+    verify_isolated_rbac ClusterRole ClusterRoleBinding || return 1
+
+    # Keep the final Pod document out of the namespaced setup until the last check.
+    sed "s/NS_ID/$ns/g;s/VICTIM/$1/g;s/verbs: \[delete\]/verbs: [$2]/g" "$dir/chaos.yaml" >"$tmp/chaos.yaml" || return 1
+    awk -v setup="$tmp/setup.yaml" -v pod="$tmp/controller.yaml" '
+        /^---$/ {
+            if (doc ~ /\nkind: Pod\n/) exit 1
+            printf "%s%s", separator, doc > setup
+            separator="---\n"; doc=""; next
+        }
+        { doc=doc $0 "\n" }
+        END { if (doc !~ /^apiVersion: v1\nkind: Pod\n/) exit 1; printf "%s", doc > pod }
+    ' "$tmp/chaos.yaml" || return 1
+    kc create -f "$tmp/setup.yaml" || return 1
+    verify_isolated_rbac ClusterRole ClusterRoleBinding || return 1
+    kc create -f "$tmp/controller.yaml" || return 1
     for _ in $(seq 1 60); do
         if kc logs chaos-local 2>/dev/null | grep -q 'Starting workers.*podchaos-pipeline'; then break; fi
         sleep 2
@@ -186,7 +205,7 @@ cleanup() {
             bounded -n "$ns" logs -l rhiza.mrchypark.dev/cluster-uid -c conductor --tail=4 || :
         fi
         # Do not bypass a failed child precondition through namespace deletion.
-        if [ "$unresolved" = yes ] || [ -n "$quota_uid$experiment_uid" ]; then
+        if [ "$unresolved" = yes ] || [ -n "$quota_uid$experiment_uid" ] || ! require_namespace; then
             echo "Child cleanup unconfirmed; retaining namespace $ns" >&2
             rc=1
         else
@@ -398,7 +417,7 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
             then .[0].metadata.uid else error("ambiguous recovery target") end')
         now=$(date +%s)
         # Whole-second timestamps can round the observed interval up by almost 1s.
-        if [ -n "$target" ] && [ "$((now - absent_since))" -gt 60 ]; then break; fi
+        if [ -n "$target" ] && [ "$((now - absent_since))" -gt "$grace" ]; then break; fi
         if [ "$now" -ge "$deadline" ]; then
             echo 'BLOCKED: no recovery RhizaCluster during sustained quorum loss' >&2
             exit 2

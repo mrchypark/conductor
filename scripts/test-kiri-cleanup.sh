@@ -57,17 +57,13 @@ kubectl() {
                 jq '.metadata.uid="other-quota"' "$root/server.json"
                 return
             fi
-            if ! grep -q 'Create unconfirmed' "$root/stderr"; then
-                echo get >>"$root/retries"
-                return 124
-            fi
             echo get >>"$root/reads"
             case "$scenario" in
                 *-unknown) return 124 ;;
                 *-foreign) label=other ;;
                 *) label=mock-run ;;
             esac
-            jq --arg uid "${scenario%%-*}-uid" --arg label "$label" '
+            jq --arg uid "untrusted-uid" --arg label "$label" '
                 .metadata.uid=$uid | .metadata.labels["conductor-proof-run"]=$label
             ' "$root/server.json"
             return ;;
@@ -165,22 +161,9 @@ for scenario in timeout replaced ns quota-owned quota-foreign quota-unknown ns-o
         test ! -e "$run/deletes"
     elif [ "${scenario#*-}" != "$scenario" ]; then
         test "$status" = 1
-        test "$(wc -l <"$run/retries")" -eq 3
-        case "$scenario" in
-            *-owned)
-                test "$(wc -l <"$run/reads")" -eq 1
-                if [ "$scenario" = quota-owned ]; then
-                    printf '%s\n' quota ns >"$run/expected"
-                else
-                    echo ns >"$run/expected"
-                fi
-                diff "$run/expected" "$run/deletes"
-                diff "$run/expected" "$run/confirmed" ;;
-            *)
-                test "$(wc -l <"$run/reads")" -eq 3
-                grep -q 'Unresolved creation' "$run/stderr"
-                test ! -e "$run/deletes" ;;
-        esac
+        test "$(wc -l <"$run/reads")" -eq 1
+        grep -q 'Unresolved creation' "$run/stderr"
+        test ! -e "$run/deletes"
     elif [ "$scenario" = timeout ]; then
         test "$status" = 124
         printf '%s\n' binding experiment ns quota role >"$run/expected"
