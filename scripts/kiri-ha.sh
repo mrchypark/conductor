@@ -9,13 +9,68 @@ case ${KIRI_CHECK:-ha} in
 esac
 ns=conductor-proof-$(openssl rand -hex 6)
 tmp=$(mktemp -d)
-owned=no
-role=no
-binding=no
-experiment=no
-quota=no
+ns_uid=
+role_uid=
+binding_uid=
+experiment_uid=
+quota_uid=
 pf=
-kc() { kubectl --context kiri --namespace "$ns" "$@"; }
+kc() { kubectl --context kiri --namespace "$ns" --request-timeout=30s "$@"; }
+bounded() { kubectl --context kiri --request-timeout=15s "$@"; }
+run_id=$(openssl rand -hex 16)
+create_uid() {
+    bounded create "$@" --dry-run=client -o json >"$tmp/raw.json" || return 1
+    jq -e --arg run "$run_id" --arg ns "$ns" --arg owner "$ns_uid" '
+        .metadata.labels["conductor-proof-run"]=$run |
+        if .kind=="ClusterRole" or .kind=="ClusterRoleBinding" then
+            .metadata.ownerReferences=[{apiVersion:"v1",kind:"Namespace",name:$ns,uid:$owner}]
+        elif .kind!="Namespace" then .metadata.namespace=$ns else . end
+    ' "$tmp/raw.json" >"$tmp/owned.json" || return 1
+    if uid=$(bounded create -f "$tmp/owned.json" -o jsonpath='{.metadata.uid}') && [ -n "$uid" ]; then
+        printf '%s\n' "$uid"
+        return
+    fi
+    # A failed response does not imply a failed creation. Never adopt by name.
+    for retry in 1 2 3; do
+        if uid=$(bounded get -f "$tmp/owned.json" -o json |
+            jq -er --arg run "$run_id" 'select(.metadata.labels["conductor-proof-run"]==$run) |
+                .metadata.uid | select(length>0)'); then
+            printf '%s\n' "$uid"
+            return
+        fi
+        sleep "$retry"
+    done
+    echo "Create unconfirmed for $ns ($1); check label conductor-proof-run=$run_id" >&2
+    return 1
+}
+# Arguments: creation UID, REST path, resource/name, wait seconds.
+delete_owned() {
+    [ -n "$1" ] || return 0
+    until_time=$(( $(date +%s) + $4 ))
+    sent=no
+    while :; do
+        if [ "$(date +%s)" -ge "$until_time" ]; then
+            echo "Deletion not confirmed: $2" >&2
+            return 1
+        fi
+        if ! current=$(bounded get "$3" -n "$ns" --ignore-not-found -o jsonpath='{.metadata.uid}'); then
+            sleep 3
+            continue
+        fi
+        [ -n "$current" ] || return 0
+        [ "$current" = "$1" ] || { echo "UID changed: $2" >&2; return 1; }
+        if [ "$sent" = no ]; then
+            jq -nc --arg uid "$1" '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}' >"$tmp/delete.json" || return 1
+            if bounded delete --raw "$2" -f "$tmp/delete.json" >/dev/null; then
+                sent=yes
+            else
+                sleep 3
+            fi
+            continue
+        fi
+        sleep 2
+    done
+}
 disconnect() {
     if [ -n "$pf" ]; then
         kill "$pf" 2>/dev/null || :
@@ -24,16 +79,12 @@ disconnect() {
     fi
 }
 remove_experiment() {
-    kc delete podchaos conductor-once --ignore-not-found --timeout=60s || return 1
-    remaining=$(kc get podchaos conductor-once --ignore-not-found -o name) || return 1
-    [ -z "$remaining" ] || return 1
-    experiment=no
+    delete_owned "$experiment_uid" "/apis/chaos-mesh.org/v1alpha1/namespaces/$ns/podchaos/conductor-once" podchaos.chaos-mesh.org/conductor-once 60 || return 1
+    experiment_uid=
 }
 release_quota() {
-    kc delete resourcequota conductor-dr --ignore-not-found --timeout=60s || return 1
-    remaining=$(kc get resourcequota conductor-dr --ignore-not-found -o name) || return 1
-    [ -z "$remaining" ] || return 1
-    quota=no
+    delete_owned "$quota_uid" "/api/v1/namespaces/$ns/resourcequotas/conductor-dr" resourcequota/conductor-dr 60 || return 1
+    quota_uid=
 }
 service_target() {
     kc get svc conductor -o json | jq -er --arg svc "$service_uid" '
@@ -58,10 +109,8 @@ check_survivor() {
 start_isolated() {
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$tmp/key" -out "$tmp/crt" -subj /CN=localhost 2>/dev/null
     kc create secret tls chaos-tls --cert="$tmp/crt" --key="$tmp/key"
-    kubectl --context kiri create clusterrole "$ns" --verb=get,list,watch --resource=remoteclusters.chaos-mesh.org
-    role=yes
-    kubectl --context kiri create clusterrolebinding "$ns" --clusterrole="$ns" --serviceaccount="$ns:chaos-local"
-    binding=yes
+    role_uid=$(create_uid clusterrole "$ns" --verb=get,list,watch --resource=remoteclusters.chaos-mesh.org)
+    binding_uid=$(create_uid clusterrolebinding "$ns" --clusterrole="$ns" --serviceaccount="$ns:chaos-local")
     sed "s/NS_ID/$ns/g;s/VICTIM/$1/g;s/verbs: \[delete\]/verbs: [$2]/g" "$dir/chaos.yaml" | kc create -f -
     for _ in $(seq 1 60); do
         if kc logs chaos-local 2>/dev/null | grep -q 'Starting workers.*podchaos-pipeline'; then break; fi
@@ -71,38 +120,34 @@ start_isolated() {
 }
 cleanup() {
     rc=$?
-    trap - EXIT INT TERM
+    trap - EXIT
+    trap '' HUP INT TERM
     disconnect
-    if [ "$quota" = yes ]; then
-        release_quota || rc=1
-    fi
-    if [ "$experiment" = yes ]; then
-        remove_experiment || rc=1
-    fi
-    for kind in clusterrolebinding clusterrole; do
-        if [ "$kind" = clusterrolebinding ]; then created=$binding; else created=$role; fi
-        if [ "$created" = yes ]; then
-            kubectl --context kiri delete "$kind" "$ns" || rc=1
-            left=$(kubectl --context kiri get "$kind" "$ns" --ignore-not-found -o name) || rc=1
-            [ -z "$left" ] || rc=1
+    release_quota || rc=1
+    remove_experiment || rc=1
+    rbac=/apis/rbac.authorization.k8s.io/v1
+    delete_owned "$binding_uid" "$rbac/clusterrolebindings/$ns" "clusterrolebinding/$ns" 60 || rc=1
+    delete_owned "$role_uid" "$rbac/clusterroles/$ns" "clusterrole/$ns" 60 || rc=1
+    if [ -n "$ns_uid" ]; then
+        if [ "$rc" != 0 ] && [ "$(bounded get namespace "$ns" -o jsonpath='{.metadata.uid}')" = "$ns_uid" ]; then
+            bounded -n "$ns" get pods || :
+            bounded -n "$ns" get events --field-selector type=Warning --sort-by=.lastTimestamp | tail -6 || :
+            bounded -n "$ns" logs operator --tail=4 || :
+            bounded -n "$ns" logs -l rhiza.mrchypark.dev/cluster-uid -c conductor --tail=4 || :
         fi
-    done
-    if [ "$owned" = yes ]; then
-        if [ "$rc" != 0 ]; then
-            kc get pods || :
-            kc get events --field-selector type=Warning --sort-by=.lastTimestamp | tail -6 || :
-            kc logs operator --tail=4 || :
-            kc logs -l rhiza.mrchypark.dev/cluster-uid -c conductor --tail=4 || :
+        # Do not bypass a failed child precondition through namespace deletion.
+        if [ -n "$quota_uid$experiment_uid" ]; then
+            echo "Child cleanup unconfirmed; retaining namespace $ns" >&2
+            rc=1
+        else
+            delete_owned "$ns_uid" "/api/v1/namespaces/$ns" "namespace/$ns" 480 || rc=1
         fi
-        kubectl --context kiri delete namespace "$ns" --timeout=480s || rc=1
-        left=$(kubectl --context kiri get namespace "$ns" --ignore-not-found -o name) || rc=1
-        [ -z "$left" ] || rc=1
     fi
     find "$tmp" -depth -delete
     exit "$rc"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' HUP INT TERM
 forward() {
     disconnect
     : >"$tmp/pf"
@@ -129,8 +174,7 @@ tar -xf "$archive" -C "$tmp/oci"
 blobs=$tmp/oci/blobs/sha256
 manifest=$blobs/$(jq -er '.manifests[0].digest|split(":")[1]' "$tmp/oci/index.json")
 media=$(jq -er .mediaType "$manifest")
-kubectl --context kiri create namespace "$ns"
-owned=yes
+ns_uid=$(create_uid namespace "$ns")
 kc create -f "$dir/registry.yaml" -f "$dir/floci.yaml"
 kc wait --for=condition=Ready pod/registry pod/floci --timeout=180s
 forward floci 4566
@@ -180,7 +224,14 @@ submit() {
     expected=$2
     shift 2
     body=$(jq -nc --arg id "$id" '{execution_request_id:$id,workspace_id:"ws-local",handler:"payload.echo",handler_version:"1",operation:"echo",actor:{type:"service",id:"proof"},idempotency_key:$id,input:{marker:$id}}')
-    code=$(curl --noproxy "*" --max-time 90 -sS -o "$tmp/response" -w '%{http_code}' -H "$workspace" -H 'Content-Type: application/json' "$@" --data "$body" "$base$endpoint") || { cat "$tmp/response"; exit 1; }
+    if [ "$id" = after-restore ]; then
+        kc exec registry -- wget -T 60 -S -O- --header "$workspace" --header 'Content-Type: application/json' \
+            --header 'Prefer: respond-async' --post-data "$body" "$service_url" >"$tmp/response" 2>"$tmp/status" ||
+            { cat "$tmp/status" >&2; exit 1; }
+        code=$(awk '$1 ~ /^HTTP\// {print $2}' "$tmp/status")
+    else
+        code=$(curl --noproxy "*" --max-time 90 -sS -o "$tmp/response" -w '%{http_code}' -H "$workspace" -H 'Content-Type: application/json' "$@" --data "$body" "$base$endpoint") || { cat "$tmp/response"; exit 1; }
+    fi
     echo "POST $id HTTP $code"
     [ "$code" = "$expected" ] || { jq -c '.error' "$tmp/response" >&2; exit 1; }
     if [ "$expected" = 503 ]; then
@@ -243,8 +294,7 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
     start_isolated "$victims" delete
     kc get rhizaclusters -o json | jq -e --arg source "$source_uid" '[.items[].metadata.uid]==[$source]'
     # Block only new Pod objects in this disposable namespace, not the recovery CR.
-    quota=yes
-    kc create quota conductor-dr --hard=pods=0
+    quota_uid=$(create_uid quota conductor-dr -n "$ns" --hard=pods=0)
     kc wait --for=jsonpath='{.status.hard.pods}'=0 resourcequota/conductor-dr --timeout=60s
     source_state >"$tmp/original"
     jq -e --arg pods "$pods" --arg image "$image" '
@@ -253,8 +303,7 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
     test "$(service_target)" = "$source_uid"
     forward "$survivor" 8080
     http --retry 6 --retry-delay 2 --retry-max-time 45 "$base/readyz"
-    experiment=yes
-    kc create -f "$tmp/failure.yaml"
+    experiment_uid=$(create_uid -f "$tmp/failure.yaml" -n "$ns")
     absent_since=
     deadline=$(( $(date +%s) + 90 ))
     while :; do
@@ -336,7 +385,21 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
         verify sync
         verify queued
     done
-    submit after-restore 202 -H 'Prefer: respond-async'
+    # A Pod tunnel bypasses both EndpointSlice routing and the ClusterIP.
+    disconnect
+    for attempt in $(seq 1 60); do
+        if kc get endpointslices -l kubernetes.io/service-name=conductor -o json |
+            jq -e --arg pods "$restored" --arg uid "$service_uid" '
+                (.items | length > 0 and all(.[]; any(.metadata.ownerReferences[]?; .uid==$uid))) and
+                ([.items[].endpoints[] | select(.conditions.ready!=false) | .targetRef.name] |
+                 unique == ($pods | split("\n") | sort))' >/dev/null; then break; fi
+        [ "$attempt" -lt 60 ] || { echo 'Service endpoints did not converge' >&2; exit 1; }
+        sleep 2
+    done
+    service_url="http://conductor:8080$endpoint"
+    kc exec registry -- wget -T 15 -qO- --header "$workspace" "$service_url/exec_sync" |
+        jq -e '.id=="exec_sync" and .status=="succeeded" and .output.marker=="sync"'
+    submit after-restore 202
     for pod in $restored; do
         forward "$pod" 8080
         verify after-restore
@@ -347,6 +410,8 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
     check_survivor present
     forward "$survivor" 8080
     submit "stale" 503 -H 'Prefer: respond-async'
+    source_state >"$tmp/current"
+    check_survivor present
     for pod in $restored; do
         forward "$pod" 8080
         code=$(curl --noproxy '*' --max-time 30 -sS -o "$tmp/absent" -w '%{http_code}' -H "$workspace" "$base$endpoint/exec_stale")
@@ -370,8 +435,7 @@ elif ! kubectl --context kiri get pods -A -o json | jq -e 'any(.items[]; .metada
 fi
 survivor=$(echo "$pods" | sed -n '2p')
 forward "$survivor" 8080
-kc create -f "$tmp/kill.yaml"
-experiment=yes
+experiment_uid=$(create_uid -f "$tmp/kill.yaml" -n "$ns")
 kc wait --for=delete "pod/$victim" --timeout=60s
 for _ in $(seq 1 10); do
     kc get podchaos conductor-once -o json >"$tmp/experiment"

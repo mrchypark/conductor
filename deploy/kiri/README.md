@@ -77,13 +77,18 @@ credentials. This is not a cloud-provider contract suite or a durable backup.
   the two voters have been absent for at least 60 seconds. The quota is
   then removed to allow target scheduling. The test checks injection records and
   loss of readiness on the live survivor, then checks the same Service UID switches to a
-  new cluster UID at generation zero, verifies restored and fresh results on
-  three target voters, and confirms the surviving old writer rejects new writes. The separate
+  new cluster UID at generation zero. It checks ready EndpointSlice members,
+  reads and submits via the Service from the registry Pod, then checks
+  restored and fresh results on three target voters. It requires the same
+  surviving old container before and after a rejected POST. The separate
   scripts/kiri-dr.sh and dr/ fixtures remain reference-host SQL experiments.
 
 Exit 0 means the selected checks passed, 1 (or another tool error) is failure,
 2 denotes unavailable capability or incomplete recovery evidence. On exit
 the script stops its own forwards, deletes its namespace and checks absence.
+Cleanup uses UID preconditions and bounded retries. If the API remains down,
+check the reported namespace and labeled resources after recovery. Run
+`sh scripts/test-kiri-cleanup.sh` for the offline cleanup checks.
 
 ## Embedded GuardOnly verification — 2026-12-17 KST
 
