@@ -1,39 +1,15 @@
-# Conductor DR 검증 — Rhiza Core v0.57.1 · operator v0.1.12 GuardOnly
+# Conductor 원격 SQL 참조 호스트의 복원과 HA 검증
 
-[LiveBlueGreen](../README.md#livebluegreen-667)은 HA·DR과 별도로 검증한다.
-이전 후보 `5198fa16`의 합성 시험은 후속 클러스터의 `recoveryHistory`가 0건이라 실패했다.
-이는 정식 조합의 시험 결과가 아니다.
+Conductor가 별도 Rhiza SQL 서버를 사용하는 경우에만 이 절차를 쓴다.
+기본 시험은 정상인 원본에서 **Conductor를 정지하고 수동 복원을 요청한 뒤**
+새 대상에 다시 연결한다. 운영 중인 클러스터에 적용하는 스크립트가 아니다.
 
-오퍼레이터와 참조 호스트의 init·writer는 모두 상위 `runtime.json`의 InitImage 다이제스트를 사용한다. 오퍼레이터 차트 0.1.12의 RhizaCluster CRD가 필요하다. 아래 v0.35.0 시험 기록은 당시 결과이며 현 버전의 실행 증거가 아니다.
-참조 호스트는 immutable Secret `sql-client`를 먼저 만들고 UID와 token 바이트의 SHA-256을 GuardOnly.SQLSecret에 고정한다.
+Conductor 안에서 Rhiza를 실행한다면 [내장형 HA와 과반 상실 후 자동 DR](../README.md)
+또는 [계획 전환](../README.md#livebluegreen)을 사용한다. 여기서 검증하는
+SQL 서버 교체는 무중단 HTTP 전환이나 [빈 디스크 복구](../../../docs/fresh-disk-recovery.md)를
+입증하지 않는다.
 
-저장소 루트에서 `scripts/kiri-dr.sh`를 실행한다. 기존 embedded HA 스크립트와
-별개다. Kiri 컨텍스트에 v1alpha2 RhizaCluster CRD, ARM64 노드, 로컬 레지스트리
-NodePort 접근, 네임스페이스 생성·삭제 권한이 필요하다. 로컬에서는 Go 1.27.5,
-기존 `kiri-build` BuildKit 빌더, kubectl, jq, openssl, tar, shasum, AWS SigV4
-지원 curl을 사용한다. 기본값은 현재 소스 빌드다. 선택 인수는 본인이 신뢰하는
-linux/arm64 단일 이미지 OCI tar 경로다.
-
-## 검증 범위
-
-1. 임의의 전용 네임스페이스에 고정 버전 Floci, 레지스트리, 오퍼레이터,
-   immutable 프로필과 3개 SQL voter를 만든다. 테스트 버킷은 해당 Floci에만 있다.
-2. Service의 모든 준비된 엔드포인트가 원본과 일치하는지 검사하고, 그중 하나에
-   루프백 터널을 연결한다. Conductor HTTP로 `payload.echo`를 제출한 뒤
-   `exec_before`의 성공 상태와 출력을 확인한다.
-3. 테스트 앱을 종료하고 이 실행에서 생성한 Service에만 수동 복원 주석을 붙인다.
-   GuardOnly가 원본을 봉인하고 **다른 UID의 generation 0**에 복원한다.
-   기존 UID에서 generation 번호가 증가하는 방식이 아니다.
-4. 원래 Service UID와 새 대상 선택자, transition, 앵커, fork tip, 대상 voter
-   3개를 확인한다. 살아 있는 원본 voter 각각에 직접 보낸 쓰기는 HTTP 503과
-   `durability_unavailable`로 거부되어야 한다.
-5. 새 대상에 새 터널과 Conductor Pod를 띄운다. 기존 실행의 전체 JSON을 비교하고
-   `exec_after`를 새로 실행한 뒤 두 결과를 확인한다. 터널은 특정 Pod에 고정되므로
-   이 검증은 앱 재시작을 포함하며 무중단 전환을 입증하지 않는다.
-6. 포트포워딩을 종료하고, 생성 당시 UID와 일치하는 테스트 네임스페이스만 삭제한 뒤
-   부재를 확인한다. 기존 클러스터와 외부 오브젝트 스토리지는 사용하지 않는다.
-
-## 선택형 원격 SQL 설정
+## 연결 설정
 
 - `CONDUCTOR_RHIZA_SQL_URL`: 신뢰하는 HTTPS origin. 시스템 CA와 호스트 이름을
   검증한다. 운영에서는 reference-host 앞의 신뢰된 TLS 종단이 필요하다.
@@ -48,14 +24,55 @@ linux/arm64 단일 이미지 OCI tar 경로다.
   테스트용 scratch 이미지는 시스템 CA를 포함하지 않으므로 운영에 사용하지 않는다.
 
 원격 변수 일부만 설정하거나 embedded 관리형 식별자와 함께 설정하면 기동에 실패한다.
-원격 설정이 없으면 기존 모드로 동작한다. reference-host 요청 제한은 1 MiB다.
+원격 설정이 없으면 내장형으로 동작한다. reference-host 요청 제한은 1 MiB다.
 쓰기 응답 유실·503·불완전한 영수증은 성공도 확정 실패도 아니다. 자동 재제출하거나
 대상이 특정되지 않은 `/recover-pending`을 호출하지 않는다. 원래 실행 ID로 상태와
 외부 효과를 대조한다. 이 경로는 기존 embedded 데이터를 옮기는 마이그레이션이 아니다.
 
-[Rhiza v0.41.0 공식 GuardOnly 계약](https://github.com/mrchypark/rhiza/blob/v0.41.0/docs/guarded-before-ack-recovery.md)
+## 시험 준비와 실행
 
-## 선택형 HA 검증
+Rhiza Core v0.57.1과 오퍼레이터 차트 0.1.13의 v1alpha2 RhizaCluster CRD를
+사용한다. 오퍼레이터와 참조 호스트의 init·writer는 모두
+[런타임 설정](../runtime.json)의 `InitImage` 다이제스트(v0.1.13)를 쓴다.
+스크립트는 변경할 수 없는 Secret `sql-client`를 먼저 만들고 해당 UID와
+토큰 바이트의 SHA-256을 `GuardOnly.SQLSecret`에 고정한다.
+
+전용 시험 클러스터를 가리키는 kubectl 컨텍스트 `kiri`, ARM64 노드,
+레지스트리 NodePort 접근과 네임스페이스 생성·삭제 권한이 필요하다.
+Go 1.27.5, Docker Buildx 빌더 `kiri-build`, kubectl, jq, openssl, tar,
+shasum, AWS SigV4 지원 curl을 준비한다. 저장소 루트에서 목적에 맞는
+명령 하나를 실행한다. 기본값은 현재 소스 빌드다. 이미 빌드했다면 명령
+끝에 신뢰하는 linux/arm64 단일 이미지 OCI tar 경로를 추가한다.
+
+```sh
+KIRI_CHECK=dr scripts/kiri-dr.sh
+KIRI_CHECK=ha-isolated scripts/kiri-dr.sh
+KIRI_CHECK=ha-dr-isolated scripts/kiri-dr.sh
+```
+
+각 명령은 새 시험 환경을 만든다. 종료 시 포트포워딩을 중단하고 생성 당시
+UID와 일치하는 시험 자원만 정리한다. 삭제가 확인되지 않으면 해당 자원의
+UID와 잔여 상태를 확인한다. 종료 코드 2는 복구를 확인하지 못한 결과다.
+
+## 정상 원본에서 수동 복원 (`dr`)
+
+1. 임의의 전용 네임스페이스에 고정 버전 Floci, 레지스트리, 오퍼레이터,
+   immutable 프로필과 3개 SQL voter를 만든다. 테스트 버킷은 해당 Floci에만 있다.
+2. Service의 모든 준비된 엔드포인트가 원본과 일치하는지 검사하고, 그중 하나에
+   루프백 터널을 연결한다. Conductor HTTP로 `payload.echo`를 제출한 뒤
+   `exec_before`의 성공 상태와 출력을 확인한다.
+3. Conductor를 정지하고 시험용 `rhiza-sql` Service의
+   `rhiza.mrchypark.dev/recover-source-uid` 주석에 원본 UID를 지정한다.
+   GuardOnly가 원본을 봉인하고 **다른 UID의 generation 0**에 복원한다.
+   기존 UID에서 generation 번호가 증가하는 방식이 아니다.
+4. 원래 Service UID와 새 대상 선택자, transition, 앵커, fork tip, 대상 voter
+   3개를 확인한다. 살아 있는 원본 voter 각각에 직접 보낸 쓰기는 HTTP 503과
+   `durability_unavailable`로 거부되어야 한다.
+5. 새 대상에 새 터널과 Conductor Pod를 띄운다. 기존 실행의 전체 JSON을 비교하고
+   `exec_after`를 새로 실행한 뒤 두 결과를 확인한다. 터널은 특정 Pod에 고정되므로
+   이 검증은 앱 재시작을 포함하며 무중단 전환을 입증하지 않는다.
+
+## 단일 SQL voter 교체 (`ha-isolated`)
 
 `KIRI_CHECK=ha-isolated scripts/kiri-dr.sh`는 같은 GuardOnly 프로필을 새로
 만들되 DR 주석을 붙이지 않고 Pod 교체만 검증한다. 기본 DR 실행과 독립적이다.
@@ -78,17 +95,7 @@ linux/arm64 단일 이미지 OCI tar 경로다.
 모든 시점의 무중단 처리, 임의의 다중 장애를 입증하지 않는다. 이 실험의 대상은
 reference-host SQL voter이며 embedded 서버의 복구를 대신 검증하지 않는다.
 
-### v0.35.0에서 기대할 수 있는 범위
-
-GuardOnly에서는 생존 과반의 처리와 유실 voter의 자동 교체를 구분해야 한다.
-[reference-host의 기동 조건](https://github.com/mrchypark/rhiza/blob/v0.35.0/cmd/rhiza-ha-init/serve.go#L70-L75)은
-세대 보호가 켜진 경우 `RunReplacementLoop`를 시작하지 않는다.
-[writer 명단 검증](https://github.com/mrchypark/rhiza/blob/v0.35.0/pkg/operator/guard_writers.go#L119-L130)은
-초기 명단에 없는 새 Pod UID를 거부한다. Kubernetes가 Pod를 재생성한 사실만으로는
-DB voter 교체에 성공한 것이 아니다. 3/3 미복귀 시 스크립트는 생존자에서 두 실행을
-다시 조회하고 **종료 코드 2**로 끝난다. 권한 또는 초기화 상태를 수동 변경하지 않는다.
-
-### Pod 유실 직후 공식 수동 복원 요청
+## voter 하나를 잃은 뒤 수동 복원 (`ha-dr-isolated`)
 
 `KIRI_CHECK=ha-dr-isolated scripts/kiri-dr.sh`는 별도 격리 실행이다. 같은 방법으로
 Pod 하나를 종료하고 생존자를 통해 두 번째 실행을 저장한 뒤, 원본 voter 두 개만
@@ -98,19 +105,7 @@ Ready인지 확인한다. Conductor를 정지하고 그 두 voter가 여전히 R
 오퍼레이터 로그를 출력하고 2로 종료한다. 전환되면 새 3/3, 두 원본의 쓰기 차단,
 기존 두 실행의 전체 JSON과 신규 실행을 검증한다.
 
-[GuardOnly 컨트롤러](https://github.com/mrchypark/rhiza/blob/v0.35.0/pkg/operator/guard_controller.go#L187-L214)는
-수동 요청을 판별하기 **전에** 원본 writer 명단을 검사한다. Pod가 유실되거나
-새 UID로 재생성되면 이 검사를 통과하지 못한다. 수동 요청은 장애 감지 대기만
-생략하며, 상태 변경이나 원본 명단 재작성으로 검사를 우회하지 않는다.
-
-### Kiri 검증 기록 (2026-12-14, Rhiza v0.35.0)
-
-동일한 Conductor 이미지 `sha256:1e4181b37bde62397e5b8791c156d93c13b6e0e68828acf5d81280fd663d6e55`를 사용했다.
-
-| 모드 / 격리 네임스페이스 접미사 | 관측 |
-| --- | --- |
-| `ha-isolated` / `ecebe7c1d308` | 11:56:57 UTC PodKill 1회. 두 생존자 각각의 선형화 조회에서 `exec_before`와 장애 후 제출한 `exec_survivor`가 모두 succeeded, 출력 일치. 120초 뒤에도 새 Pod는 Init:1/2. 종료 2. |
-| `ha-dr-isolated` / `9d8a2d8e4f1b` | 12:00:01 UTC PodKill 1회. 두 HTTP 실행 모두 200. 2/3에서 원본 UID `5afc3c78-54e3-4fc9-a086-079df8824500`에 대한 공식 복원 주석 확인. 90초 이상 `unknown or replaced writer`, transition null, 원본 외 CR 없음, Service 전환 없음, 2/3 유지. 종료 2. |
-
-두 실험 모두 장애 주입과 종료는 확인했지만 **3/3 복구에는 실패했다**.
-정상 원본 3개가 살아 있는 상태에서의 계획된 GuardOnly 복원 성공과 구분한다.
+**판정 한계:** 생존자에서 쓰기가 성공하거나 복원 주석이 붙어도 교체나 복원이
+완료된 것은 아니다. 교체는 새 voter에서 기존 결과를 읽어 확인하고, 복원은
+새 클러스터로의 Service 전환과 원본 쓰기 차단까지 확인한다. writer 명단이나
+상태를 임의로 바꿔 검사를 우회하지 않는다.

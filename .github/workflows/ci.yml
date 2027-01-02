@@ -15,6 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Kiri live retirement regression
+        run: |
+          jq --version
+          sh scripts/test-kiri-live-retirement.sh
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

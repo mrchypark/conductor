@@ -272,7 +272,10 @@ verify_rhiza() {
 source_uid=
 render() {
     if [ "$1" = cluster ] && [ "${KIRI_CHECK:-ha}" = live ]; then
-        sed '/^              - name: CONDUCTOR_WORKER_ID$/i\
+        # Keep the production retention default out of this disposable live proof.
+        sed '/^spec:$/a\
+  provisionalRetentionSeconds: 90
+/^              - name: CONDUCTOR_WORKER_ID$/i\
               - {name: CONDUCTOR_LIVE_HANDOFF, value: "true"}
 ' "$dir/cluster.yaml" >"$tmp/live-cluster.yaml"
         grep -q 'name: CONDUCTOR_LIVE_HANDOFF' "$tmp/live-cluster.yaml" || return 1

@@ -77,8 +77,8 @@ if [ "$KIRI_CHECK" != live ]; then
         select(index("podchaos") and index("remoteclusters")) | .[] + ".chaos-mesh.org"' \
         "$tmp/discovery" >"$tmp/names"
 fi
-# Pin the rhiza-operator 0.1.12 OCI manifest, not the shared cluster's schema.
-chart=oci://ghcr.io/mrchypark/charts/rhiza-operator@sha256:db2cf450706888ee05343b18a9ee097432a76f245017acfead1557bb19ce0eef
+# Pin the rhiza-operator 0.1.13 OCI manifest, not the shared cluster's schema.
+chart=oci://ghcr.io/mrchypark/charts/rhiza-operator@sha256:78bc3eadac3617121e96dfea3ec0eea833226ac80f23f2bfae673cb4a695b616
 valid_id "${chart##*@sha256:}" || fail 'invalid Rhiza chart digest'
 helm show crds "$chart" >"$tmp/chart.yaml" || fail 'cannot read pinned Rhiza chart'
 rhiza_crd=rhizaclusters.rhiza.mrchypark.dev
