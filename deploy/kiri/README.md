@@ -325,10 +325,18 @@ final runs used the linux/arm64 manifest
   POST to the unchanged old container returned 503 `storage unavailable`.
   All three new readers returned 404 `execution not found` for that ID and
   still returned the new successful marker. This establishes rejection at
-  the application boundary with lost quorum, not fencing of a separate
+  the application boundary after inducing quorum loss, not the quorum
+  state at the time of the POST, fencing of a separate
   surviving quorum or proof of a particular internal rejection stage.
 - HA (`conductor-proof-5ab58240aa53`, exit 0): one successful Pod kill,
   survivor accepted 202, replacement gs94t → fnfcx, three ready and all
   three markers present on the replacement. This tests voter, not node loss.
 - Both namespaces, temporary cluster RBAC and PodChaos were gone afterward.
   API ready, metrics available, node CPU 192m (3%) at 12:10:10 KST.
+
+The follow-up DR run in `conductor-proof-73d2f69c3a35` (same local image,
+target `310b8be0-d4f8-4656-a717-f122ab529271`) also verified ready
+EndpointSlice membership and the in-cluster HTTP Service read and POST
+(202). The old Pod UID and container ID matched before and after its
+503; three target readers returned 404 for that ID and the positive
+control still succeeded. UID-conditional cleanup completed.

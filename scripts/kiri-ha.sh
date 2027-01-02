@@ -26,13 +26,16 @@ create_uid() {
             .metadata.ownerReferences=[{apiVersion:"v1",kind:"Namespace",name:$ns,uid:$owner}]
         elif .kind!="Namespace" then .metadata.namespace=$ns else . end
     ' "$tmp/raw.json" >"$tmp/owned.json" || return 1
-    if uid=$(bounded create -f "$tmp/owned.json" -o jsonpath='{.metadata.uid}') && [ -n "$uid" ]; then
+    # Persist the intent before sending the request, including across signals
+    # between command substitution and assignment in the parent shell.
+    mv "$tmp/owned.json" "$tmp/pending.json" || return 1
+    if uid=$(bounded create -f "$tmp/pending.json" -o jsonpath='{.metadata.uid}') && [ -n "$uid" ]; then
         printf '%s\n' "$uid"
         return
     fi
     # A failed response does not imply a failed creation. Never adopt by name.
     for retry in 1 2 3; do
-        if uid=$(bounded get -f "$tmp/owned.json" -o json |
+        if uid=$(bounded get -f "$tmp/pending.json" -o json |
             jq -er --arg run "$run_id" 'select(.metadata.labels["conductor-proof-run"]==$run) |
                 .metadata.uid | select(length>0)'); then
             printf '%s\n' "$uid"
@@ -41,6 +44,27 @@ create_uid() {
         sleep "$retry"
     done
     echo "Create unconfirmed for $ns ($1); check label conductor-proof-run=$run_id" >&2
+    return 1
+}
+recover_pending() {
+    [ -f "$tmp/pending.json" ] || return 0
+    for attempt in 1 2 3; do
+        if recovered=$(bounded get -f "$tmp/pending.json" -o json |
+            jq -er --arg run "$run_id" 'select(.metadata.labels["conductor-proof-run"]==$run) |
+                .metadata.uid | select(length>0)'); then
+            case $(jq -r .kind "$tmp/pending.json") in
+                Namespace) ns_uid=$recovered ;;
+                ClusterRole) role_uid=$recovered ;;
+                ClusterRoleBinding) binding_uid=$recovered ;;
+                ResourceQuota) quota_uid=$recovered ;;
+                PodChaos) experiment_uid=$recovered ;;
+                *) return 1 ;;
+            esac
+            return 0
+        fi
+        sleep "$attempt"
+    done
+    echo "Unresolved creation in $ns: check conductor-proof-run=$run_id; retaining namespace" >&2
     return 1
 }
 # Arguments: creation UID, REST path, resource/name, wait seconds.
@@ -110,7 +134,9 @@ start_isolated() {
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$tmp/key" -out "$tmp/crt" -subj /CN=localhost 2>/dev/null
     kc create secret tls chaos-tls --cert="$tmp/crt" --key="$tmp/key"
     role_uid=$(create_uid clusterrole "$ns" --verb=get,list,watch --resource=remoteclusters.chaos-mesh.org)
+    rm "$tmp/pending.json"
     binding_uid=$(create_uid clusterrolebinding "$ns" --clusterrole="$ns" --serviceaccount="$ns:chaos-local")
+    rm "$tmp/pending.json"
     sed "s/NS_ID/$ns/g;s/VICTIM/$1/g;s/verbs: \[delete\]/verbs: [$2]/g" "$dir/chaos.yaml" | kc create -f -
     for _ in $(seq 1 60); do
         if kc logs chaos-local 2>/dev/null | grep -q 'Starting workers.*podchaos-pipeline'; then break; fi
@@ -123,6 +149,8 @@ cleanup() {
     trap - EXIT
     trap '' HUP INT TERM
     disconnect
+    unresolved=no
+    recover_pending || { unresolved=yes; rc=1; }
     release_quota || rc=1
     remove_experiment || rc=1
     rbac=/apis/rbac.authorization.k8s.io/v1
@@ -136,7 +164,7 @@ cleanup() {
             bounded -n "$ns" logs -l rhiza.mrchypark.dev/cluster-uid -c conductor --tail=4 || :
         fi
         # Do not bypass a failed child precondition through namespace deletion.
-        if [ -n "$quota_uid$experiment_uid" ]; then
+        if [ "$unresolved" = yes ] || [ -n "$quota_uid$experiment_uid" ]; then
             echo "Child cleanup unconfirmed; retaining namespace $ns" >&2
             rc=1
         else
@@ -175,6 +203,7 @@ blobs=$tmp/oci/blobs/sha256
 manifest=$blobs/$(jq -er '.manifests[0].digest|split(":")[1]' "$tmp/oci/index.json")
 media=$(jq -er .mediaType "$manifest")
 ns_uid=$(create_uid namespace "$ns")
+rm "$tmp/pending.json"
 kc create -f "$dir/registry.yaml" -f "$dir/floci.yaml"
 kc wait --for=condition=Ready pod/registry pod/floci --timeout=180s
 forward floci 4566
@@ -295,6 +324,7 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
     kc get rhizaclusters -o json | jq -e --arg source "$source_uid" '[.items[].metadata.uid]==[$source]'
     # Block only new Pod objects in this disposable namespace, not the recovery CR.
     quota_uid=$(create_uid quota conductor-dr -n "$ns" --hard=pods=0)
+    rm "$tmp/pending.json"
     kc wait --for=jsonpath='{.status.hard.pods}'=0 resourcequota/conductor-dr --timeout=60s
     source_state >"$tmp/original"
     jq -e --arg pods "$pods" --arg image "$image" '
@@ -304,6 +334,7 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
     forward "$survivor" 8080
     http --retry 6 --retry-delay 2 --retry-max-time 45 "$base/readyz"
     experiment_uid=$(create_uid -f "$tmp/failure.yaml" -n "$ns")
+    rm "$tmp/pending.json"
     absent_since=
     deadline=$(( $(date +%s) + 90 ))
     while :; do
@@ -436,6 +467,7 @@ fi
 survivor=$(echo "$pods" | sed -n '2p')
 forward "$survivor" 8080
 experiment_uid=$(create_uid -f "$tmp/kill.yaml" -n "$ns")
+rm "$tmp/pending.json"
 kc wait --for=delete "pod/$victim" --timeout=60s
 for _ in $(seq 1 10); do
     kc get podchaos conductor-once -o json >"$tmp/experiment"
