@@ -511,7 +511,7 @@ func run(addr, dsn string) (err error) {
 	srv.wasmPush = wasmPush
 	httpServer := &http.Server{
 		Addr:              addr,
-		Handler:           store.Persistence().WithGuardProbe(srv),
+		Handler:           store.Persistence().WithGuardProbe(srv, os.Getenv("CONDUCTOR_LIVE_HANDOFF") == "true"),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      2 * time.Minute,

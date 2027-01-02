@@ -16,7 +16,7 @@ func TestReferenceHostGuard(t *testing.T) { checkGuard(t, "dr/", "source.yaml", 
 
 func checkGuard(t *testing.T, dir, clusterFile string, embedded bool) {
 	writer := "example.invalid/conductor@sha256:" + strings.Repeat("a", 64)
-	initImage := "ghcr.io/mrchypark/rhiza-operator@sha256:15874a016edd02688ff944788b2be1c42adc9a8e1676cb7d340e3eee07774edc"
+	initImage := "ghcr.io/mrchypark/rhiza-operator@sha256:11547e5aff369a4e54197bc2c2f8711a0a1d5ffda95cee4aeb92b84614dba60e"
 	if !embedded {
 		writer = initImage
 	}

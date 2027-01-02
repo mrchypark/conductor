@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/felixge/httpsnoop"
 	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
@@ -488,10 +490,40 @@ var _ guardProber = (*managedsql.Host)(nil)
 
 // WithGuardProbe leaves direct and remote SQL listeners untouched. The managed
 // host authenticates operator challenges independently of the application.
-func (d *DB) WithGuardProbe(next http.Handler) http.Handler {
+func (d *DB) WithGuardProbe(next http.Handler, liveHandoff bool) http.Handler {
+	if host, managed := d.db.(*managedsql.Host); managed && liveHandoff {
+		handler := managedruntime.LiveHandoffHandler(next, host.GuardProbe, host.AuthorizeGuardAdmin, liveHandoffOptions())
+		return logHandoffAdmin(handler, log.Default())
+	}
 	host, ok := d.db.(guardProber)
 	if !ok {
 		return next
 	}
 	return managedruntime.GuardProbeHandler(next, host.GuardProbe)
+}
+
+func liveHandoffOptions() managedruntime.LiveHandoffOptions {
+	// Match cmd/conductor/http_handlers.go: 4 MiB WASM + 1 MiB multipart overhead.
+	// 32 pending bodies total at most 160 MiB, excluding runtime overhead.
+	return managedruntime.LiveHandoffOptions{
+		Wait:         90 * time.Second, // Leave 30s of the server's 2-minute write budget.
+		MaxPending:   32,
+		MaxBodyBytes: 5 << 20,
+	}
+}
+
+func logHandoffAdmin(next http.Handler, logger *log.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/recovery/drain", "/recovery/handoff", "/recovery/drain-abort":
+		default:
+			next.ServeHTTP(w, r)
+			return
+		}
+		path := r.URL.Path
+		logger.Printf("%s start=%s", path, time.Now().UTC().Format(time.RFC3339Nano))
+		// Preserve optional ResponseWriter interfaces on the admin paths.
+		metrics := httpsnoop.CaptureMetrics(next, w, r)
+		logger.Printf("%s end=%s status=%d", path, time.Now().UTC().Format(time.RFC3339Nano), metrics.Code)
+	})
 }

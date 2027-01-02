@@ -1,20 +1,119 @@
-# Kiri: Conductor / Rhiza Core v0.57.0 Embedded NoPVC
+# Kiri: Conductor / Rhiza Core v0.57.1 Embedded NoPVC
 
-Use a fresh, isolated namespace only. The operator v0.1.10 linux/arm64 and amd64 OCI index
+## LiveBlueGreen (#667)
+
+### Operator v0.1.12 — 2027-01-02, isolated Kiri
+
+**Passed.** Core v0.57.1, operator/init and chart 0.1.12, linux/arm64
+Conductor S3 manifest `sha256:09a88a381f7981280e9786d589a618072c7de1e6da6177bf56cab06c581dac2a`.
+Green reused the same application layers with a new config label and digest.
+The Service kept its UID and ClusterIP. A POST overlapped drain, the
+slowest POST took 7.815 s including kubectl, and a direct POST to Blue
+after cutover returned 200. Each Green voter verified 24 distinct results
+and exactly one requested, started and succeeded event per execution.
+
+Blue had `status.retired`. Green initially had no history at cutover, then
+recorded exactly one planned recovery from `3d163a1d-eae0-4ad2-a9cd-ec4556cdeb73`
+to `36db6ecd-bc7d-4d2b-b4c1-9526632eee8a`. The operation ID matched Blue's
+transition, the anchor matched Green's authority evidence, and the UTC
+completion time was valid. Both generations were 0. Wait for that record;
+a successful Service update alone is not completion.
+
+Separate Chaos Mesh runs passed in fresh namespaces. After one voter
+loss a survivor accepted a new execution and the replacement read all
+three results. After two losses with replacement blocked for 61 s, DR
+switched to `5ab1b499-d443-4672-9739-562ce82ea014`. The restored Service
+accepted a POST (202). The old survivor rejected a direct POST (503);
+all three restored voters returned 404 for that execution and read the
+positive control. This tests minority isolation, not two live quorums.
+
+### Historical verification — operator v0.1.11 (chart 0.1.11)
+
+**Blocked on operator v0.1.11.** Do not enable planned live upgrades on
+this pair. The 2027-01-02 isolated Kiri run used the official chart CRD,
+Core v0.57.1, operator/init v0.1.11 and the linux/arm64 S3 image
+`sha256:90db6697d6c81b181d72973807208db288646f4139179def5933b008d7c2e183`.
+Service identity stayed stable as its selector switched to a new cluster
+UID. Blue had `status.retired`. A POST overlapped drain; the slowest POST
+took 11.551 s including kubectl. A direct POST to the original Blue Pod
+also returned 200 after cutover. All three Green voters returned all 26
+execution results with one requested, started and succeeded event each.
+However, the successor recorded **zero** recovery entries and the operator
+repeatedly reported `guarded successor lacks matching Service cutover evidence
+(requestID or reservation mismatch)`. This is a failed transition, not a
+successful upgrade. Do not fabricate the missing history or retry writes.
+
+**Separate recovery controls passed** on that released pair and S3 image
+in fresh namespaces on the same isolated K3s API. With one voter removed
+by Chaos Mesh, a survivor accepted a POST (202) and its replacement read
+all three results. With two removed and replacements blocked for 61 s,
+automatic DR switched to cluster `1f133c88-9443-45bc-b1bc-cc1515e3b763`.
+The Service accepted a POST (202). The original surviving Pod rejected a
+direct write (503); all three recovered voters returned 404 for that ID
+and still read the positive control. This covers a minority survivor, not
+two independently functioning quorums.
+
+### Live verification requirements
+
+Run `KIRI_CHECK=live` separately from HA and DR with Core v0.57.1 and
+operator/init v0.1.12 (chart 0.1.12). Require matching Service cutover
+evidence and a recorded successor recovery in addition to the HTTP and
+per-voter checks.
+
+Set `CONDUCTOR_LIVE_HANDOFF=true` on the embedded managed listener. No separate
+gateway or handoff ConfigMap is needed. The handler waits up to 90 s, with
+32 pending requests and a 5 MiB body limit per request. Keep admin POSTs
+to `/recovery/drain`, `/recovery/drain-abort` and `/recovery/handoff` off
+public ingress. Isolate Secret access in the test namespace; only the
+operator and managed runtime should have the admin credential. Use synthetic
+traffic only: HTTP drain does not stop workers, callbacks or scheduled jobs
+from producing external effects.
+
+### Historical candidate evidence — 2027-01-02
+
+This linux/arm64 run used Go module revision `5198fa16`, not the released
+profile. The baseline was Core v0.57.0 / operator v0.1.10 (no live handoff).
+The test registry served the matching operator/init manifest
+`sha256:dc49734f1e558c37f095ab4a09333cbdc9748594baf27c71376f515628e56cb5`
+and Conductor S3 manifest
+`sha256:eeb4193619b0ded2c5954fe27a99b9fdef1ac807bdb020d5ab20871f8bf0ac14`.
+Green used the same layers with a distinct image config label and digest.
+This tests handoff, not a binary or schema migration.
+
+* HA: Chaos Mesh removed one voter. A surviving voter accepted a new
+  execution and its replacement read all three expected results.
+* DR: two voters were removed, with replacement blocked for 61 s. The
+  restored Service accepted a new execution (202); the surviving old Pod
+  rejected a direct write (503). All three restored voters returned 404
+  for that ID and read the positive control. This is not a split-quorum test.
+* Across the full DR script, cluster-wide RhizaCluster GETs were 1,647
+  in 205 s vs. 1,673 in 199 s for the released baseline. K3s CPU time
+  was 59.9 vs. 58.4 seconds. Single runs do not establish a speedup.
+
+**Kiri continuous traffic: failed final check.** One POST returned 200 after
+14.799 s (client elapsed time including `kubectl`); a direct POST to the
+original Blue Pod also returned 200 after cutover. Each of the three Green
+voters verified all 12 execution IDs and their events. The successor still
+had zero `recoveryHistory` entries:
+`guarded successor lacks matching Service cutover evidence (requestID or reservation mismatch)`.
+
+## Released HA/DR profile
+
+Use a fresh, isolated namespace only. The operator v0.1.12 linux/arm64 and amd64 OCI index
 is pinned in runtime.json at
-`sha256:15874a016edd02688ff944788b2be1c42adc9a8e1676cb7d340e3eee07774edc`. Operator and init share
+`sha256:11547e5aff369a4e54197bc2c2f8711a0a1d5ffda95cee4aeb92b84614dba60e`. Operator and init share
 that digest. The immutable runtime Secret pins top-level `WriterImage` to
 the exact Conductor OCI digest. No SQLSecret, SQL proxy or second listener.
 
-Use the Core v0.57.0 Go module and the v1alpha2 RhizaCluster CRD from
-operator chart 0.1.10 (appVersion v0.1.10, chart manifest
-`sha256:4925f3577082b94d7185f65d51e2dcf9624440f5e2d5387816224da33f81b8c1`).
-The script runs its own operator Pod; it does not install the chart or CRD.
+Use the Core v0.57.1 Go module and the v1alpha2 RhizaCluster CRD from
+operator chart 0.1.12 (appVersion v0.1.12, chart manifest
+`sha256:db2cf450706888ee05343b18a9ee097432a76f245017acfead1557bb19ce0eef`).
+`kiri-ha.sh` runs its own operator Pod; it does not install the chart or CRD.
 Inspect the releases without contacting a cluster:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.1.10
-helm show chart oci://ghcr.io/mrchypark/charts/rhiza-operator --version 0.1.10
+docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.1.12
+helm show chart oci://ghcr.io/mrchypark/charts/rhiza-operator --version 0.1.12
 ```
 
 Static checks do not establish live HA or DR; historical results below retain their original versions.
@@ -297,13 +396,16 @@ three ready voters, but did not prove injection under host pressure.
 Neither run establishes stale-writer rejection.
 
 To isolate API traffic on Kiri, use an ephemeral privileged K3s container
-with its own kubeconfig. This does not isolate CPU or RAM. It reads shared
-CRD schemas, not CR instances. Optional cache source: kiri-k8s.
+with its own kubeconfig. This does not isolate CPU or RAM. It copies only
+Chaos Mesh schemas from shared Kiri, not CR instances. Helm and yq v4
+extract the RhizaCluster CRD from the pinned OCI chart into the private
+cluster. Optional cache source: kiri-k8s.
 Run only one test at a time on a host with spare capacity.
 
 ```sh
 KIRI_CACHE_CONTAINER=kiri-k8s KIRI_CHECK=ha-isolated scripts/kiri-proof-cluster.sh /path/to/image.tar
 KIRI_CACHE_CONTAINER=kiri-k8s KIRI_CHECK=dr scripts/kiri-proof-cluster.sh /path/to/image.tar
+KIRI_CACHE_CONTAINER=kiri-k8s KIRI_CHECK=live scripts/kiri-proof-cluster.sh /path/to/image.tar
 ```
 
 ### Successful shared Kiri retest (2027-01-02, 12:05–12:10 KST)

@@ -1,6 +1,10 @@
-# Conductor DR 검증 — Rhiza Core v0.57.0 · operator v0.1.10 GuardOnly
+# Conductor DR 검증 — Rhiza Core v0.57.1 · operator v0.1.12 GuardOnly
 
-오퍼레이터와 참조 호스트의 init·writer는 모두 상위 `runtime.json`의 InitImage 다이제스트를 사용한다. 오퍼레이터 차트 0.1.10의 RhizaCluster CRD가 필요하다. 아래 v0.35.0 시험 기록은 당시 결과이며 현 버전의 실행 증거가 아니다.
+[LiveBlueGreen](../README.md#livebluegreen-667)은 HA·DR과 별도로 검증한다.
+이전 후보 `5198fa16`의 합성 시험은 후속 클러스터의 `recoveryHistory`가 0건이라 실패했다.
+이는 정식 조합의 시험 결과가 아니다.
+
+오퍼레이터와 참조 호스트의 init·writer는 모두 상위 `runtime.json`의 InitImage 다이제스트를 사용한다. 오퍼레이터 차트 0.1.12의 RhizaCluster CRD가 필요하다. 아래 v0.35.0 시험 기록은 당시 결과이며 현 버전의 실행 증거가 아니다.
 참조 호스트는 immutable Secret `sql-client`를 먼저 만들고 UID와 token 바이트의 SHA-256을 GuardOnly.SQLSecret에 고정한다.
 
 저장소 루트에서 `scripts/kiri-dr.sh`를 실행한다. 기존 embedded HA 스크립트와

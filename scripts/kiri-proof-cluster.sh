@@ -1,10 +1,10 @@
 #!/bin/sh
-# KIRI_CHECK=dr|ha-isolated [KIRI_CACHE_CONTAINER=<shared K3s Docker ID>] scripts/kiri-proof-cluster.sh image.tar
+# KIRI_CHECK=dr|ha-isolated|live [KIRI_CACHE_CONTAINER=<shared K3s Docker ID>] scripts/kiri-proof-cluster.sh image.tar
 set -eu
 umask 077
 cd "$(dirname "$0")/.."
 fail() { echo "kiri-proof: $*" >&2; exit 1; }
-case ${KIRI_CHECK:-} in dr|ha-isolated) ;; *) fail 'set KIRI_CHECK=dr or ha-isolated' ;; esac
+case ${KIRI_CHECK:-} in dr|ha-isolated|live) ;; *) fail 'set KIRI_CHECK=dr, ha-isolated or live' ;; esac
 [ "$#" = 1 ] && [ -f "$1" ] && [ -r "$1" ] || fail 'expected one readable OCI archive (relative to repo root or absolute)'
 # rancher/k3s:v1.37.1-k3s1
 image=rancher/k3s@sha256:ca7f37d993d82ef0dcdcfecb2e0e2618ea541dbaffc620c8cedebe01a82acd0d
@@ -75,9 +75,21 @@ shared_schema /apis/chaos-mesh.org/v1alpha1 >"$tmp/discovery"
 jq -er '[.resources[].name | select(test("^[a-z][a-z0-9]*$"))] | unique |
     select(index("podchaos") and index("remoteclusters")) | .[] + ".chaos-mesh.org"' \
     "$tmp/discovery" >"$tmp/names"
-echo rhizaclusters.rhiza.mrchypark.dev >>"$tmp/names"
+# Pin the rhiza-operator 0.1.12 OCI manifest, not the shared cluster's schema.
+chart=oci://ghcr.io/mrchypark/charts/rhiza-operator@sha256:db2cf450706888ee05343b18a9ee097432a76f245017acfead1557bb19ce0eef
+valid_id "${chart##*@sha256:}" || fail 'invalid Rhiza chart digest'
+helm show crds "$chart" >"$tmp/chart.yaml" || fail 'cannot read pinned Rhiza chart'
+rhiza_crd=rhizaclusters.rhiza.mrchypark.dev
+echo "$rhiza_crd" >>"$tmp/names"
 while IFS= read -r crd; do
-    shared_schema "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/$crd" >"$tmp/raw"
+    if [ "$crd" = "$rhiza_crd" ]; then
+        yq -o=json 'select(.apiVersion=="apiextensions.k8s.io/v1" and .kind=="CustomResourceDefinition"
+            and .metadata.name=="rhizaclusters.rhiza.mrchypark.dev")' "$tmp/chart.yaml" >"$tmp/selected"
+        jq -se 'select(length==1) | .[0] | select(any(.spec.versions[]; .name=="v1alpha2" and .served))' \
+            "$tmp/selected" >"$tmp/raw" || fail 'expected exactly one RhizaCluster CRD serving v1alpha2'
+    else
+        shared_schema "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/$crd" >"$tmp/raw"
+    fi
     # Never copy status, annotations, ownership, CA bundles or webhook targets.
     jq -e --arg name "$crd" 'select(.metadata.name==$name and
         (.spec.conversion.strategy // "None")=="None") |

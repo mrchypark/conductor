@@ -4,8 +4,8 @@ umask 077
 cd "$(dirname "$0")/.."
 dir=deploy/kiri
 case ${KIRI_CHECK:-ha} in
-    baseline|ha|ha-isolated|dr) ;;
-    *) echo 'KIRI_CHECK must be baseline, ha, ha-isolated or dr' >&2; exit 1 ;;
+    baseline|ha|ha-isolated|dr|live) ;;
+    *) echo 'KIRI_CHECK must be baseline, ha, ha-isolated, dr or live' >&2; exit 1 ;;
 esac
 ns=conductor-proof-$(openssl rand -hex 6)
 tmp=$(mktemp -d)
@@ -15,6 +15,7 @@ binding_uid=
 experiment_uid=
 quota_uid=
 pf=
+live_pid=
 kc() { kubectl --context kiri --namespace "$ns" --request-timeout=30s "$@"; }
 bounded() { kubectl --context kiri --request-timeout=15s "$@"; }
 run_id=$(openssl rand -hex 16)
@@ -189,6 +190,11 @@ cleanup() {
     rc=$?
     trap - EXIT
     trap '' HUP INT TERM
+    if [ -n "${live_pid:-}" ]; then
+        kill "$live_pid" 2>/dev/null || :
+        wait "$live_pid" 2>/dev/null || :
+        live_pid=
+    fi
     disconnect
     unresolved=no
     recover_pending || { unresolved=yes; rc=1; }
@@ -230,10 +236,52 @@ forward() {
     cat "$tmp/pf"; exit 1
 }
 http() { curl --noproxy '*' --max-time 90 --fail-with-body -sS "$@"; }
-# Rhiza Core v0.57.0; operator and init share the v0.1.10 OCI index (chart 0.1.10).
-rhiza=$(jq -er ".InitImage" "$dir/runtime.json")
+# Operator and managed init containers share the runtime profile's OCI pin.
+rhiza=$(jq -er '.InitImage | select(test("^[^@[:space:]]+@sha256:[a-f0-9]{64}$"))' "$dir/runtime.json")
+verify_rhiza() {
+    kc get pod operator -o json >"$tmp/operator.json"
+    jq -er --arg pin "$rhiza" --slurpfile op "$tmp/operator.json" '
+        def checked($spec; $statuses; $operator):
+            if $spec.image != $pin then error("unexpected image: " + $spec.name) else
+                [$statuses[]? | select(.name==$spec.name)] |
+                if length != 1 then error("missing or duplicate status: " + $spec.name)
+                elif (if $operator then .[0].ready==true and .[0].state.running!=null
+                      else .[0].state.terminated.exitCode==0 end)
+                then .[0].imageID | split("@") | last | sub("^[a-zA-Z0-9+.-]+://"; "")
+                else error("not successfully started: " + $spec.name) end
+            end;
+        (($op[0] | select(.metadata.deletionTimestamp==null) |
+            . as $pod | .spec.containers[] | select(.name=="operator") |
+            checked(.; $pod.status.containerStatuses; true)) // error("operator absent")),
+        ([.items[] | select(.metadata.deletionTimestamp==null)] |
+            if length!=3 then error("expected three voters") else .[] end |
+            . as $pod | if (.spec.initContainers | length)==0 then error("missing init: " + .metadata.name)
+            else .spec.initContainers[] | checked(.; $pod.status.initContainerStatuses; false) end)
+    ' "$1" >"$tmp/rhiza-ids"
+    # Some runtimes report a platform manifest instead of the pinned index.
+    while IFS= read -r actual; do
+        [ "$actual" = "${rhiza##*@}" ] && continue
+        if [ ! -f "$tmp/rhiza-index" ]; then
+            docker buildx imagetools inspect --raw "$rhiza" >"$tmp/rhiza-index"
+        fi
+        jq -e --arg id "$actual" 'any(.manifests[]?;
+            .platform.os=="linux" and .platform.architecture=="arm64" and .digest==$id)' \
+            "$tmp/rhiza-index" >/dev/null || { echo "unexpected Rhiza imageID: $actual" >&2; exit 1; }
+    done <"$tmp/rhiza-ids"
+}
 source_uid=
-render() { sed "s/NS_ID/$ns/g;s|IMAGE_REF|$image|g;s|RHIZA_IMAGE|$rhiza|g;s/SOURCE_UID/$source_uid/g" "$dir/$1.yaml"; }
+render() {
+    if [ "$1" = cluster ] && [ "${KIRI_CHECK:-ha}" = live ]; then
+        sed '/^              - name: CONDUCTOR_WORKER_ID$/i\
+              - {name: CONDUCTOR_LIVE_HANDOFF, value: "true"}
+' "$dir/cluster.yaml" >"$tmp/live-cluster.yaml"
+        grep -q 'name: CONDUCTOR_LIVE_HANDOFF' "$tmp/live-cluster.yaml" || return 1
+        set -- "$tmp/live-cluster.yaml"
+    else
+        set -- "$dir/$1.yaml"
+    fi
+    sed "s/NS_ID/$ns/g;s|IMAGE_REF|$image|g;s|RHIZA_IMAGE|$rhiza|g;s/SOURCE_UID/$source_uid/g" "$1"
+}
 archive=${1:-$tmp/image.tar}
 if [ "$#" = 0 ]; then
     docker buildx build --builder kiri-build --platform linux/arm64 --provenance=false --build-arg GO_TAGS=s3 --output "type=oci,dest=$archive" .
@@ -257,10 +305,37 @@ for digest in $(jq -r '.config.digest,.layers[].digest' "$manifest"); do
     http -T "$blobs/${digest#sha256:}" "$base$location&digest=$digest"
 done
 http -H "Content-Type: $media" -T "$manifest" "$base/v2/conductor/manifests/$ns"
-disconnect
 digest=sha256:$(shasum -a 256 "$manifest" | awk '{print $1}')
 image=127.0.0.1:$(kc get svc registry -o jsonpath='{.spec.ports[0].nodePort}')/conductor@$digest
 echo "$image"
+if [ "${KIRI_CHECK:-ha}" = live ]; then
+    # Give Green a distinct runtime image ID without rebuilding any layers.
+    blue_config_digest=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$manifest")
+    green_config=$tmp/green-config.json
+    jq -e --arg run "$run_id" '.config.Labels["dev.mrchypark.conductor.live-run"]=$run' \
+        "$blobs/${blue_config_digest#sha256:}" >"$green_config"
+    green_config_digest=sha256:$(shasum -a 256 "$green_config" | awk '{print $1}')
+    [ "$green_config_digest" != "$blue_config_digest" ] || { echo 'green config unchanged' >&2; exit 1; }
+    http -D "$tmp/header" -X POST "$base/v2/conductor/blobs/uploads/"
+    location=$(awk 'tolower($1)=="location:"{print $2}' "$tmp/header" | tr -d '\r')
+    case "$location" in /v2/conductor/blobs/uploads/*) ;; *) exit 1;; esac
+    case "$location" in *\?*) sep='&' ;; *) sep='?' ;; esac
+    http -H 'Content-Type: application/octet-stream' -T "$green_config" \
+        "$base$location${sep}digest=$green_config_digest"
+    green_manifest=$tmp/green.json
+    jq -e --arg pin "$green_config_digest" --argjson size "$(wc -c <"$green_config")" '
+        select(.schemaVersion==2 and .mediaType=="application/vnd.oci.image.manifest.v1+json")
+        | .config.digest=$pin | .config.size=$size
+    ' "$manifest" >"$green_manifest"
+    green_digest=sha256:$(shasum -a 256 "$green_manifest" | awk '{print $1}')
+    [ "$green_digest" != "$digest" ] || { echo 'green digest unchanged' >&2; exit 1; }
+    http -H "Content-Type: $media" -T "$green_manifest" "$base/v2/conductor/manifests/$ns-green"
+    http -H "Accept: $media" -o "$tmp/green-readback" "$base/v2/conductor/manifests/$green_digest"
+    cmp "$green_manifest" "$tmp/green-readback"
+    green_image=${image%@*}@$green_digest
+    echo "green: $green_image"
+fi
+disconnect
 openssl rand -hex 32 | tr -d '\n' >"$tmp/token"
 jq -e --rawfile token "$tmp/token" --arg writer "$image" \
     'select($token|length==64) | .Storage.admin_token=$token | .WriterImage=$writer |
@@ -281,12 +356,14 @@ for _ in $(seq 1 30); do
 done
 kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "$selector" --timeout=480s
 kc get pods -l "$selector" -o wide
-kc get pods -l "$selector" -o json | jq -e --arg digest "$digest" '
+kc get pods -l "$selector" -o json >"$tmp/voters.json"
+verify_rhiza "$tmp/voters.json"
+jq -e --arg digest "$digest" '
     .items | length==3 and all(.[];
       (.status.containerStatuses[0].imageID | endswith($digest)) and
       any(.spec.containers[0].env[]; .name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-v1") and
-      any(.spec.containers[0].env[]; .name=="CONDUCTOR_WORKER_ID" and .valueFrom.fieldRef.fieldPath=="metadata.name"))'
-pods=$(kc get pods -l "$selector" -o json | jq -er '[.items[]|select(.status.containerStatuses[0].ready)|.metadata.name]|select(length==3)|.[]')
+      any(.spec.containers[0].env[]; .name=="CONDUCTOR_WORKER_ID" and .valueFrom.fieldRef.fieldPath=="metadata.name"))' "$tmp/voters.json"
+pods=$(jq -er '[.items[]|select(.status.containerStatuses[0].ready)|.metadata.name]|select(length==3)|.[]' "$tmp/voters.json")
 endpoint=/v1/workspaces/ws-local/executions
 workspace='X-Workspace-Id: ws-local'
 submit() {
@@ -341,6 +418,18 @@ grep -q '<Key>' "$tmp/list"
 echo "Floci archive objects (first page): $(grep -o '<Key>' "$tmp/list" | wc -l)"
 disconnect
 if [ "${KIRI_CHECK:-ha}" = baseline ]; then exit 0; fi
+if [ "${KIRI_CHECK:-ha}" = live ]; then
+    # Live profile Secrets are confined to this run's temporary Kiri namespace.
+    case "$ns" in conductor-proof-*) ;; *) exit 1 ;; esac
+    require_namespace
+    kc create role live-profile --verb=create,get --resource=secrets
+    require_namespace
+    kc create rolebinding live-profile --role=live-profile --serviceaccount="$ns:operator"
+    # Share verify_rhiza, the baseline state and the EXIT cleanup trap.
+    # shellcheck source=/dev/null
+    . ./scripts/kiri-live.sh
+    exit 0
+fi
 # Recovery is an independent run; never treat object presence as restore proof.
 if [ "${KIRI_CHECK:-ha}" = dr ]; then
     test -n "$service_uid"
@@ -447,6 +536,7 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
     target_selector="rhiza.mrchypark.dev/cluster-uid=$target,rhiza.mrchypark.dev/generation=0"
     kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "rhiza.mrchypark.dev/cluster-uid=$target" --timeout=480s
     kc get pods -l "$target_selector" -o json >"$tmp/targets.json"
+    verify_rhiza "$tmp/targets.json"
     restored=$(jq -er --arg image "$image" '[.items[] | select(.metadata.deletionTimestamp==null and
             .spec.containers[0].image==$image and .status.containerStatuses[0].ready and
             any(.spec.containers[0].env[]; .name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-v1"))
@@ -525,7 +615,9 @@ submit recovered 202 -H 'Prefer: respond-async'
 verify recovered
 disconnect
 kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "$selector" --timeout=480s
-replacement=$(kc get pods -l "$selector" -o json | jq -er --arg old "$pods" '[.items[]|select(.status.containerStatuses[0].ready)|.metadata.name] - ($old|split("\n")) | select(length==1) | .[0]')
+kc get pods -l "$selector" -o json >"$tmp/voters.json"
+verify_rhiza "$tmp/voters.json"
+replacement=$(jq -er --arg old "$pods" '[.items[]|select(.metadata.deletionTimestamp==null and .status.containerStatuses[0].ready)|.metadata.name] - ($old|split("\n")) | select(length==1) | .[0]' "$tmp/voters.json")
 echo "replacement $victim -> $replacement"
 forward "$replacement" 8080
 verify sync
