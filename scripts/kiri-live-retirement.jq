@@ -6,7 +6,10 @@ def one($why): check(length==1; $why) | .[0];
 def utc:
     check(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?(Z|[+]00:00)\\z"); "invalid UTC timestamp")
     | sub("[+]00:00$";"Z") | .[:-1] | split(".")
-    | [(.[0]+"Z"|fromdateiso8601), (((.[1] // "")+"000000000")[:9]|tonumber)];
+    | (.[0]+"Z") as $iso
+    | (try ($iso|fromdateiso8601) catch null) as $seconds
+    | check($seconds!=null and ($seconds|todateiso8601)==$iso; "invalid UTC timestamp")
+    | [$seconds, (((.[1] // "")+"000000000")[:9]|tonumber)];
 def cluster($uid):
     [$clusters[0].items[] | select(.metadata.uid==$uid)]
     | one("missing or ambiguous RhizaCluster "+$uid)
@@ -68,7 +71,13 @@ cluster($source) as $blue
         | ($start | .[0]+=85) as $lower
         | ($start | .[0]+=90) as $deadline
         | check($began <= $ended; "clock moved backwards")
-        | check($r.cleanedAt==null or ($r.cleanedAt|utc)>=$deadline; "early Blue cleanedAt")
+        | check($ended >= $deadline or ($r.deploymentCleaned==false and $r.cleanedAt==null);
+                "invalid Blue cleanup status before retention deadline")
+        | if $r.cleanedAt!=null then
+            ($r.cleanedAt|utc) as $cleaned
+            | check($cleaned >= $deadline; "early Blue cleanedAt")
+            | check($cleaned < ($ended | .[0]+=2); "future Blue cleanedAt")
+          else . end
         # Only a read completed before the deadline proves premature loss.
         | if $ended < $deadline then
             check(($remaining|length)==2 and all($remaining[]; .deletionTimestamp==null);

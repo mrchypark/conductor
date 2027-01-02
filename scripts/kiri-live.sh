@@ -288,12 +288,23 @@ echo live-blue >>"$tmp/live-ids"
 live_pair live-after
 live_overlap
 live_green_name=$(live_deployment_name "$live_target")
-for live_attempt in 1 2 3 4 5 6; do
+live_attempt=0
+while :; do
+    live_attempt=$((live_attempt+1))
     if live_cr_ready final; then break; fi
-    [ "$live_attempt" -lt 6 ] || { echo 'missing successor recoveryHistory or Blue status.retired' >&2; exit 1; }
+    [ "$live_attempt" -lt 60 ] || { echo 'missing successor recoveryHistory or Blue status.retired' >&2; exit 1; }
     sleep 1
 done
 live_resources retired "$tmp/live-before.json"
+# Confirm both objects disappeared, not merely that DELETE was accepted.
+live_attempt=0
+while :; do
+    live_attempt=$((live_attempt+1))
+    live_cr_ready final || { echo 'lost retirement evidence' >&2; exit 1; }
+    if live_resources cleaned "$tmp/live-retired.json"; then break; fi
+    [ "$live_attempt" -lt 180 ] || { echo 'Blue Deployment/PDB cleanup not confirmed' >&2; exit 1; }
+    sleep 1
+done
 verify_rhiza "$tmp/green-voters.json"
 live_pods=$(jq -er '.items[] | select(.metadata.deletionTimestamp==null) | .metadata.name' "$tmp/green-voters.json")
 for pod in $live_pods; do
@@ -311,15 +322,6 @@ for pod in $live_pods; do
     disconnect
 done
 live_no_handoff
-# Confirm both objects disappeared, not merely that DELETE was accepted.
-live_attempt=0
-while :; do
-    live_attempt=$((live_attempt+1))
-    live_cr_ready final || { echo 'lost retirement evidence' >&2; exit 1; }
-    if live_resources cleaned "$tmp/live-retired.json"; then break; fi
-    [ "$live_attempt" -lt 180 ] || { echo 'Blue Deployment/PDB cleanup not confirmed' >&2; exit 1; }
-    sleep 1
-done
 live_final_generation=$(live_service)
 [ "$live_final_generation" = "$live_generation" ] || { echo 'Service generation changed' >&2; exit 1; }
 [ "$(jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]' "$tmp/live-service")" = "$live_target" ]

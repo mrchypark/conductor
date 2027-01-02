@@ -106,7 +106,7 @@ only confirms acceptance.
 
 To run live verification without changing the shared cluster, use the
 [isolated Kiri harness](../../scripts/kiri-proof-cluster.sh) with the OCI
-archive described above. It needs Helm, yq and the pinned K3s image already
+archive described above. It needs Helm, Mike Farah's yq v4 and the pinned K3s image already
 present in Docker context `kiri`. It starts a privileged, disposable K3s
 container, verifies the private API's `kube-system` UID and installs the
 RhizaCluster CRD from the pinned chart there. Live needs no Chaos Mesh.
@@ -141,9 +141,7 @@ Require all four checks before declaring completion:
    precede the start of successful handoff. Client elapsed time includes
    kubectl overhead and cannot establish that ordering.
 2. Verify stable Service UID and ClusterIP, Green-only ready endpoints
-   and a successful direct POST to Blue after cutover. Read every result
-   and exactly one requested, started and succeeded event per execution
-   on each Green voter.
+   and a successful direct POST to Blue after cutover.
 3. Wait for Blue's `status.retired` and exactly one planned Green
    `status.recoveryHistory` entry. Match both UIDs, Blue's operation ID,
    Green's authority anchor and a valid UTC completion timestamp. A
@@ -152,11 +150,15 @@ Require all four checks before declaring completion:
    by UID. Blue's original pair must still exist at retirement and during
    a complete read between 85 and 90 seconds after retirement. Keep host
    and cluster clocks synchronized. A missed window fails the check; this
-   is sampled evidence, not a continuous watch. Require
+   is sampled evidence, not a continuous watch. Allow less than two seconds
+   of forward clock skew for the cleanup timestamp. Require
    `deploymentCleaned: true`, `cleanedAt` at least 90 s after `retiredAt`,
    and actual absence of both Blue objects from the unfiltered namespace
    list. Green must retain its Deployment, PDB and three verified voter
    UIDs, with 3/3 replicas Ready and the Service still routing to Green.
+5. After cleanup, read every result and exactly one requested, started and
+   succeeded event per execution on each Green voter. Repeat the endpoint
+   and voter identity checks after these reads.
 
 ## Interpret the result and clean up
 

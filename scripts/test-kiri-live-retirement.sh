@@ -97,6 +97,17 @@ reject 'missing Green PDB' '.items |= .[2:3]' 5 'expected PDB green'
 
 absent='.items |= .[2:]'
 complete=$clusters
+observe 90 91
+for stamp in 33Z 33.000000001+00:00 60Z 32.999999999Z; do
+    clusters=$(printf '%s\n' "$complete" | jq -c --arg stamp "$stamp" '
+        .[0].items[0].status.retired.cleanedAt=("2026-01-01T00:01:"+$stamp)')
+    case $stamp in
+        60Z) reject 'invalid UTC second 60' "$absent" 5 'invalid UTC timestamp' ;;
+        32.*) validate cleaned "$green" | jq -e '.blueAbsent' >/dev/null
+              printf 'ok: skew just under 2s\n' ;;
+        *) reject "future cleanedAt 00:01:$stamp" "$absent" 5 'future Blue cleanedAt' ;;
+    esac
+done
 clusters=$pending
 observe 89 89 0 999999999
 reject 'early Deployment disappearance despite pending status' 'del(.items[0])' 5 'Blue missing or terminating'
@@ -111,6 +122,15 @@ clusters=$complete
 validate cleaned "$green" | jq -e '.blueAbsent' >/dev/null
 prior="[$retired]"
 reject 'late status without retention evidence' "$absent" 5 'missing Blue retention observation'
+observe 85 86
+for status in true null; do
+    clusters=$(printf '%s\n' "$pending" | jq -c --argjson status "$status" '
+        .[0].items[0].status.retired.deploymentCleaned=$status')
+    reject "premature status $status/null" '.' 5 'invalid Blue cleanup status'
+done
+clusters=$(printf '%s\n' "$complete" | jq -c '.[0].items[0].status.retired.deploymentCleaned=false')
+reject 'premature cleanedAt with false status' '.' 5 'invalid Blue cleanup status'
+clusters=$pending
 observe 84 85 999999999
 reject 'read started before 85s' '.' 10 'waiting for Blue cleanup'
 observe 89 90
