@@ -63,6 +63,31 @@ func TestExecutionQuorumHTTP(t *testing.T) {
 	})
 }
 
+func TestBatchSubmissionHTTP(t *testing.T) {
+	const events = `{"events":[{"name":"demo","data":{"_execution":{"workspace_id":"ws","execution_request_id":"r"}}}]}`
+	for _, tc := range []struct {
+		name    string
+		err     error
+		status  int
+		message string
+	}{
+		{"quorum", fmt.Errorf("submission: %w", rhiza.ErrQuorumUnavailable), http.StatusServiceUnavailable, "storage unavailable"},
+		{"conflict", errors.New("duplicate request"), http.StatusConflict, "duplicate request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/workspaces/ws/events", strings.NewReader(events))
+			rec := httptest.NewRecorder()
+			ingestEvents(rec, req, "ws", func(context.Context, executions.ExecutionRequest) (executions.Execution, error) {
+				return executions.Execution{}, tc.err
+			})
+			var body struct{ Error string }
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != tc.status || body.Error != tc.message {
+				t.Fatalf("unexpected response: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestExecutionUnknownHTTP(t *testing.T) {
 	const submission = `{"execution_request_id":"r","idempotency_key":"key","handler":"demo","handler_version":"1","operation":"demo","input":{},"retry_policy":{"max_attempts":3}}`
 	const events = `{"events":[{"id":"evt","name":"demo","idempotency_key":"key","data":{"_execution":{"workspace_id":"ws","execution_request_id":"r","task_id":"task"}}}]}`

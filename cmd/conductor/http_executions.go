@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +54,10 @@ type eventResult struct {
 }
 
 func (s *server) ingestEvents(w http.ResponseWriter, r *http.Request, workspaceID string) {
+	ingestEvents(w, r, workspaceID, s.executions.Submit)
+}
+
+func ingestEvents(w http.ResponseWriter, r *http.Request, workspaceID string, submit func(context.Context, executions.ExecutionRequest) (executions.Execution, error)) {
 	var batch eventBatch
 	if err := decodeBody(w, r, &batch); err != nil || len(batch.Events) == 0 {
 		writeError(w, http.StatusBadRequest, "events must contain at least one event")
@@ -88,13 +93,11 @@ func (s *server) ingestEvents(w http.ResponseWriter, r *http.Request, workspaceI
 		if item.request.AttemptID == "" && headerAttempt != "" {
 			item.request.AttemptID = headerAttempt
 		}
-		execution, err := s.executions.Submit(r.Context(), item.request)
+		execution, err := submit(r.Context(), item.request)
 		if err != nil {
-			if errors.Is(err, rhiza.ErrCommitUnknown) || errors.Is(err, rhiza.ErrNotReady) || errors.Is(err, rhiza.ErrDurabilityUnavailable) {
-				writeExecutionError(w, err)
-				return
+			if !writeExecutionStorageError(w, err) {
+				writeError(w, http.StatusConflict, err.Error())
 			}
-			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
 		results = append(results, eventResult{
@@ -327,15 +330,22 @@ func writeCausationHeaders(w http.ResponseWriter, execution executions.Execution
 	}
 }
 
-func writeExecutionError(w http.ResponseWriter, err error) {
+func writeExecutionStorageError(w http.ResponseWriter, err error) bool {
 	if errors.Is(err, rhiza.ErrCommitUnknown) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{
 			"class": "commit_unknown", "message": "commit outcome unknown; reconcile the original execution before retrying", "retryable": false,
 		}})
-		return
+		return true
 	}
 	if errors.Is(err, rhiza.ErrNotReady) || errors.Is(err, rhiza.ErrDurabilityUnavailable) || errors.Is(err, rhiza.ErrQuorumUnavailable) {
 		writeError(w, http.StatusServiceUnavailable, "storage unavailable")
+		return true
+	}
+	return false
+}
+
+func writeExecutionError(w http.ResponseWriter, err error) {
+	if writeExecutionStorageError(w, err) {
 		return
 	}
 	var hErr *handlers.Error

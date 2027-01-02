@@ -31,11 +31,30 @@ kubectl() {
             if [ "$3" != "$tmp/pending.json" ] || ! jq -e '
                 .metadata.labels["conductor-proof-run"]=="mock-run"
             ' "$3" >/dev/null; then echo "invalid intent" >>"$root/errors"; return 1; fi
+            if [ "$scenario" = quota-forbidden ]; then
+                echo 'Error from server (Forbidden): error when creating' >&2
+                return 1
+            fi
             cp "$3" "$root/server.json"
+            if [ "$scenario" = quota-replaced ]; then
+                echo quota-uid
+                return
+            fi
             return 124 ;;
         get:-f)
+            if [ "$scenario" = quota-forbidden ]; then
+                if [ "$*" = "get -f $tmp/pending.json --ignore-not-found -o name" ] && [ -f "$3" ]; then
+                    touch "$root/absent"
+                    return 0
+                fi
+                return 1
+            fi
             if [ "$3" != "$tmp/pending.json" ] || ! cmp -s "$3" "$root/server.json"; then
                 echo "missing pending intent" >>"$root/errors"; return 1
+            fi
+            if [ "$scenario" = quota-replaced ]; then
+                jq '.metadata.uid="other-quota"' "$root/server.json"
+                return
             fi
             if ! grep -q 'Create unconfirmed' "$root/stderr"; then
                 echo get >>"$root/retries"
@@ -68,7 +87,7 @@ kubectl() {
     if [ "$1" = get ]; then
         if [ -f "$root/$key" ]; then
             echo "$key" >>"$root/confirmed"
-        elif [ "$scenario" = replaced ] || [ "$scenario" = "$key" ]; then
+        elif [ "$scenario" = replaced ] || [ "$scenario" = "$key" ] || [ "$scenario" = "$key-replaced" ]; then
             echo "other-$key"
         else
             echo "$key-uid"
@@ -97,6 +116,11 @@ case "$scenario" in
         role_uid=; binding_uid=; quota_uid=; experiment_uid=
         case "$scenario" in
             ns-*) ns_uid=; ns_uid=$(create_uid namespace "$ns") ;;
+            quota-replaced)
+                quota_uid=$(create_uid quota conductor-dr -n "$ns" --hard=pods=0)
+                # Interrupted after assignment but before removing the intent.
+                test "$quota_uid" = quota-uid && test -f "$tmp/pending.json" || exit 2
+                exit 1 ;;
             quota-*) quota_uid=$(create_uid quota conductor-dr -n "$ns" --hard=pods=0) ;;
         esac
         echo "unexpected create success" >>"$root/errors" ;;
@@ -104,14 +128,25 @@ case "$scenario" in
 esac
 SH
 
-for scenario in timeout replaced ns quota-owned quota-foreign quota-unknown ns-owned ns-foreign ns-unknown; do
+for scenario in timeout replaced ns quota-owned quota-foreign quota-unknown ns-owned ns-foreign ns-unknown \
+    quota-forbidden quota-replaced; do
     run=$root/$scenario
     mkdir "$run"
     status=0
     sh "$root/run" "$run" "$scenario" 2>"$run/stderr" || status=$?
     if [ -s "$run/errors" ]; then cat "$run/errors" >&2; exit 1; fi
     test ! -d "$run/work"
-    if [ "${scenario#*-}" != "$scenario" ]; then
+    if [ "$scenario" = quota-forbidden ]; then
+        test "$status" = 1
+        test -f "$run/absent"
+        echo ns >"$run/expected"
+        diff "$run/expected" "$run/deletes"
+        diff "$run/expected" "$run/confirmed"
+    elif [ "$scenario" = quota-replaced ]; then
+        test "$status" = 1
+        grep -q 'UID changed: .*/resourcequotas/conductor-dr' "$run/stderr"
+        test ! -e "$run/deletes"
+    elif [ "${scenario#*-}" != "$scenario" ]; then
         test "$status" = 1
         test "$(wc -l <"$run/retries")" -eq 3
         case "$scenario" in

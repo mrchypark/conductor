@@ -29,9 +29,17 @@ create_uid() {
     # Persist the intent before sending the request, including across signals
     # between command substitution and assignment in the parent shell.
     mv "$tmp/owned.json" "$tmp/pending.json" || return 1
-    if uid=$(bounded create -f "$tmp/pending.json" -o jsonpath='{.metadata.uid}') && [ -n "$uid" ]; then
+    if uid=$(bounded create -f "$tmp/pending.json" -o jsonpath='{.metadata.uid}' 2>"$tmp/create.err") && [ -n "$uid" ]; then
         printf '%s\n' "$uid"
         return
+    fi
+    cat "$tmp/create.err" >&2
+    # Only a definite rejection followed by confirmed absence clears intent.
+    if grep -Eq '^Error from server \((Forbidden|Unauthorized|Invalid|BadRequest)\):' "$tmp/create.err" &&
+        found=$(bounded get -f "$tmp/pending.json" --ignore-not-found -o name) &&
+        [ -z "$found" ]; then
+        rm "$tmp/pending.json"
+        return 1
     fi
     # A failed response does not imply a failed creation. Never adopt by name.
     for retry in 1 2 3; do
@@ -53,13 +61,17 @@ recover_pending() {
             jq -er --arg run "$run_id" 'select(.metadata.labels["conductor-proof-run"]==$run) |
                 .metadata.uid | select(length>0)'); then
             case $(jq -r .kind "$tmp/pending.json") in
-                Namespace) ns_uid=$recovered ;;
-                ClusterRole) role_uid=$recovered ;;
-                ClusterRoleBinding) binding_uid=$recovered ;;
-                ResourceQuota) quota_uid=$recovered ;;
-                PodChaos) experiment_uid=$recovered ;;
+                Namespace) known=${ns_uid:=$recovered} ;;
+                ClusterRole) known=${role_uid:=$recovered} ;;
+                ClusterRoleBinding) known=${binding_uid:=$recovered} ;;
+                ResourceQuota) known=${quota_uid:=$recovered} ;;
+                PodChaos) known=${experiment_uid:=$recovered} ;;
                 *) return 1 ;;
             esac
+            if [ "$known" != "$recovered" ]; then
+                echo "UID changed during creation in $ns; retaining namespace" >&2
+                return 1
+            fi
             return 0
         fi
         sleep "$attempt"
