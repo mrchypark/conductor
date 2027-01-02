@@ -1,40 +1,30 @@
-# API-key delivery adapter (local integration slice)
+# API-key delivery for a fixed GET request
 
-`internal/connectors/delivery.go` consumes credentials from an external credential
-provider in memory and uses a single fixed AMP mapping: Gowid, raw `Authorization`, no prefix,
-HTTPS `openapi.gowid.com/v2/expense-statements`, GET only. Query parameters may
-come from the trusted snapshot, never execution/browser input. This uses the
-existing catalog and AMP authentication client, not a second credential store.
+**Using the standard server?** Follow [Run a connector with an external
+credential](credential-provider-execution.md) for API-key connectors. The server
+uses a grant reference and a DPoP-bound token. It does not load the binding
+below or expose this adapter as an HTTP handler.
 
-The adapter is wired to trusted-service executions through the operator-configured
-[`connector.credentials.invoke@1` handler](credential-provider-execution.md). This does not provide
-public user authentication or consent management. The existing
-service Bearer is not user delegation. Login, code+PKCE callback, session-bound
-handoff/state verification, workspace authorization, confidential-client token
-acquisition and refresh/offline lifecycle remain consumer integration work.
-No service token or another client's token may replace the human token source.
+This page describes a narrower option for developers working inside the
+Conductor Go module. The [delivery adapter](../internal/connectors/delivery.go)
+retrieves a key for one approved request. It uses the catalog entry `gowid` and
+sends only `GET https://openapi.gowid.com/v2/expense-statements` with the raw
+key in `Authorization`. Neither the destination nor the header is configurable
+for another API.
 
-## Calling contract
+## Prepare a trusted binding
 
-Construct `connectors.NewAPIKeyDelivery(issuer, binding, tokenSource,
-authorityClient, providerClient)`, then call `Invoke(ctx)` for one fixed GET.
-`DeliveryTokenSource` is `func(context.Context) (string, error)` and must return
-the execution consumer's own current human token for the credential provider's
-configured resource and required credential-use scope. The provider validates token owner/consumer
-and current grant on every retrieval. The caller binds this source to the expected
-user; job metadata is not authority. Source failures are sanitized.
-
-The issuer must currently be an HTTPS **origin**. Base-path issuers such as
-`https://id.example/tenant` are deliberately rejected, not silently rewritten.
-The binding is copied by value from trusted server configuration/handoff review:
+Obtain the grant and reviewed values from your credential provider. The example
+shows the shape of a Go `DeliveryBinding`, not a consent request. Keep any query
+parameters in the reviewed URL, outside execution input.
 
 ```json
 {
-  "grant_id": "opaque-grant-id",
-  "provider_id": "operator-registered-provider-id",
+  "grant_id": "approved-grant",
+  "provider_id": "registered-provider-id",
   "connection_generation": "opaque-generation",
   "credential_version": 1,
-  "connector_digest": "authenticated-review-digest",
+  "connector_digest": "reviewed-digest",
   "header": "Authorization",
   "prefix": "",
   "url": "https://openapi.gowid.com/v2/expense-statements",
@@ -42,88 +32,62 @@ The binding is copied by value from trusted server configuration/handoff review:
 }
 ```
 
-Use actual reviewed values; the example does not create consent. Provider ID is
-an explicit mapping, not an inferred AMP name. Generation stays opaque, version
-is decoded directly as signed int64 (including values above 2^53). All ten
-required delivery response fields must match, with `kind=api_key`, a nonempty key,
-and future expiry. Duplicate/null/missing fields are rejected; additive fields
-are tolerated. Rotation to a new version requires a new explicit trusted snapshot;
-no automatic version acceptance or generation conversion is performed.
+Use the registered provider ID, not a name inferred from the catalog.
+`connection_generation` is an opaque string. `credential_version` is a positive
+signed 64-bit integer; preserve it without floating-point conversion.
+`prefix` must be present and empty. A binding for a Bearer-prefixed key does
+not match. The consent expiry must be in the future.
 
-Every Invoke performs empty-body POST
-`/auth/v1/connection-grants/{escaped-grant-id}/credential` with the current human
-Bearer, then the fixed provider GET. No cookies or redirects, application retries,
-cached-key fallback, credential persistence, error-body forwarding, or key/token
-logging are added. Retrieval and provider JSON are bounded to 64 KiB and 1 MiB.
-Errors contain only fixed messages/status codes. Successful provider JSON is
-decoded, checked for literal key/token echoes, and normalized before return.
-This check does not promise arbitrary encoded/derived-secret detection or a
-proxy-style output projection. Injected clients/transports/token sources must not
-log secrets. Ordinary Go memory is garbage-collected, not guaranteed zeroized.
+## What happens on each call
 
-Revocation/expiry blocks later retrieval, not a key already delivered or a request
-already sent. There is no atomic credential-provider/SaaS transaction. Restarted/expired
-user authority must fail closed; no persistent-token fallback is implemented.
+Construct `connectors.NewAPIKeyDelivery(issuer, binding, tokenSource,
+authorityClient, providerClient)` and call `Invoke(ctx)`. Use an HTTPS origin
+without a tenant path as the issuer. The two HTTP clients contact the credential
+provider and the destination respectively.
 
-## Verification and credential-provider fixture bridge
+1. The token source, `func(context.Context) (string, error)`, supplies the
+   consumer's current user access token for credential use, without the
+   `Bearer ` prefix. Your application obtains and renews this token.
+2. The adapter sends a bodyless
+   `POST /auth/v1/connection-grants/{escaped-grant-id}/credential` with
+   `Authorization: Bearer <user-access-token>`. This path and response are
+   a custom contract, not an OAuth endpoint. The provider must check the
+   consumer, user and current consent.
+3. Return HTTP 200 JSON containing all binding fields **except** `url`, plus
+   `"kind": "api_key"` and a nonempty `api_key`. All eight shared fields must
+   match exactly. Missing or null required fields and duplicate names fail;
+   additional fields are ignored. Key rotation requires a new reviewed binding.
+4. Only after validation does the adapter send the fixed GET. It expects HTTP
+   200 JSON. The delivery and destination response limits are 64 KiB and 1 MiB
+   respectively. The adapter rejects literal key or token echoes, not every
+   possible encoding of a secret. Do not log credentials in custom transports.
 
-Self-contained certificate-verified TLS authority/provider fixtures:
+There is no cached-key fallback or redirect following. Revoking consent can
+block the next retrieval, but cannot undo a request already sent.
 
-```sh
-go test -count=1 ./internal/connectors -run '^TestAPIKeyDelivery'
-```
+## Test without a live destination
 
-A compatible credential provider supplies a disposable real-authorization fixture. To run the optional
-bridge, its parent process supplies these environment variables directly to a
-child test process (no token in command arguments, files, shell history or logs):
-
-- `CONDUCTOR_DELIVERY_LIVE=1`
-- `CONDUCTOR_DELIVERY_ISSUER`: fixture HTTPS origin
-- `CONDUCTOR_DELIVERY_CA_FILE`: public PEM CA certificate path
-- `CONDUCTOR_DELIVERY_BINDING`: the JSON above, using exact reviewed fixture values
-- `CONDUCTOR_DELIVERY_HUMAN_TOKEN`: disposable execution consumer's real use token
-- `CONDUCTOR_DELIVERY_EXPECTED_API_KEY`: disposable synthetic key; provider
-  Authorization must match exactly (never logged)
-- `CONDUCTOR_DELIVERY_EXPECT_DENIED=1`: optional revoked-grant check; requires
-  an Invoke error, empty result and zero provider requests
+From the repository root, run the self-contained TLS tests:
 
 ```sh
-go test -count=1 ./internal/connectors -run '^TestAPIKeyDeliveryCredentialProviderFixture$'
+CONDUCTOR_DELIVERY_LIVE=0 go test -count=1 ./internal/connectors -run '^TestAPIKeyDelivery'
 ```
 
-Run from the Conductor repository. The bridge retrieves twice from the credential provider
-but routes provider calls exclusively to a local TLS fixture; it never contacts
-Gowid. The environment source is test-only, not a production user-token lifecycle.
-Do not capture child environments or use production tokens. Without explicit
-opt-in the bridge skips; that skip is not real credential-provider E2E evidence.
+The optional [fixture bridge](../internal/connectors/delivery_live_test.go)
+requires a separately provisioned, disposable HTTPS credential provider. It
+does not create consent or contact the real destination. Have a test harness
+supply these variables privately to the test process:
 
-The credential provider's 2026-09-07 follow-up reports explicit support for the empty Authorization
-prefix, removing the initial registration mismatch in its current worktree.
-Its documented producer tests cover HTTPS standalone/restart delivery and local
-TLS raw-header injection; the Conductor bridge subsequently passed as recorded below.
-Existing Bearer consent is not converted: prefix remains part of the digest. Raw header
-evidence is the pinned Gowid SDK `client/client.go` (`Authorization = APIKey`) and
-Conductor's existing `TestGowidConnectorCallsV2API`, not a new live SaaS test.
-OAuth credential delivery, BFF callback/state integration, user authority lifecycle,
-public execution wiring, live SaaS and HA acceptance are not established here.
+- `CONDUCTOR_DELIVERY_LIVE=1`, `CONDUCTOR_DELIVERY_ISSUER` (HTTPS origin) and
+  `CONDUCTOR_DELIVERY_CA_FILE` (PEM CA file).
+- `CONDUCTOR_DELIVERY_BINDING` (binding JSON), `CONDUCTOR_DELIVERY_HUMAN_TOKEN`
+  (disposable user token) and `CONDUCTOR_DELIVERY_EXPECTED_API_KEY` (test key).
 
-Local validation (2026-09-07): adapter tests including `-race`, `go vet ./...`,
-and the final `go test -count=1 ./...` passed. An earlier full run failed the
-existing workflow callback-count test; three isolated reruns and the final full run
-passed without changing that code.
+```sh
+go test -count=1 -v ./internal/connectors -run '^TestAPIKeyDeliveryCredentialProviderFixture$'
+```
 
-Real issuer bridge validation (2026-09-07): the credential provider's disposable fixture
-ran the actual Conductor test before and after HTTPS standalone restart. Both
-runs passed delivery with a real confidential-consumer human token and two local
-provider GETs with exact API-key equality. After owner revocation, the credential provider checked
-HTTP 404 and reran Conductor with the same token/binding in denied mode: error,
-empty output and zero provider requests. The producer's source and success log
-were inspected; the two delivery
-subtests took 9.86s and 8.57s. Provider traffic remained local TLS, not live Gowid.
-This completes the adapter's real-issuer gate, not application login, BFF state
-consumption, queue/public execution wiring, or HA acceptance.
-
-To reproduce, the credential provider's own fixture runner must start a disposable
-HTTPS issuer, create reviewed delivery consent, and pass the generic
-`CONDUCTOR_DELIVERY_*` environment variables above to Conductor's child test.
-The fixture runner's setup commands belong to that provider's implementation.
+The normal run checks two GETs against a local TLS server. With
+`CONDUCTOR_DELIVERY_EXPECT_DENIED=1`, it expects an error, empty output and
+zero GETs. That alone does not distinguish revocation from a network failure.
+Without opt-in the bridge skips. These variables are for tests only.

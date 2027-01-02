@@ -2,6 +2,61 @@
 # Sourced by kiri-ha.sh after baseline; its EXIT trap owns live_pid and cleanup.
 # shellcheck disable=SC2154
 
+# Rhiza V1Alpha2GenesisDeploymentName: first ten SHA-256 bytes of the CR UID.
+live_deployment_name() {
+    live_hash=$(printf %s "$1" | shasum -a 256) || return 1
+    printf 'rhiza-%.20s-g0\n' "$live_hash"
+}
+
+live_clock() {
+    jq -nc 'now as $t | ($t|floor) as $s | [$s, (($t-$s)*1e9|floor)]'
+}
+
+live_resources() {
+    live_began=$(live_clock) || exit 1
+    kc get deployments.apps,poddisruptionbudgets.policy -o json >"$tmp/live-resources" || exit 1
+    live_ended=$(live_clock) || exit 1
+    jq -ec --arg ns "$ns" --arg source "$source_uid" --arg target "${live_target:-}" \
+        --argjson crRead "${live_cr_read:-null}" \
+        --argjson began "$live_began" --argjson ended "$live_ended" \
+        --arg blueName "$live_blue_name" --arg greenName "${live_green_name:-}" --arg phase "$1" \
+        --slurpfile clusters "$tmp/live-clusters" --slurpfile prior "$2" \
+        -f scripts/kiri-live-retirement.jq "$tmp/live-resources" >"$tmp/live-$1.json" || {
+        live_rc=$?
+        if [ "$1:$live_rc" = cleaned:10 ]; then return 1; fi
+        exit 1
+    }
+    cat "$tmp/live-$1.json" || exit 1
+    if [ "$1" = cleaned ]; then
+        jq -e '.blueAbsent==true' "$tmp/live-cleaned.json" >/dev/null && return 0
+        # Carry the near-deadline observation into subsequent cleanup polls.
+        jq -e '.retained' "$tmp/live-cleaned.json" >/dev/null || exit 1
+        mv "$tmp/live-cleaned.json" "$2" || exit 1
+        return 1
+    fi
+}
+
+live_allow_retirement() {
+    # No delete access to Green, other workloads or non-live runs.
+    require_namespace
+    kc create -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: live-retirement}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: ["$live_blue_name"]
+    verbs: [delete]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    resourceNames: ["$live_blue_name-pdb"]
+    verbs: [delete]
+EOF
+    require_namespace
+    kc create rolebinding live-retirement --role=live-retirement --serviceaccount="$ns:operator"
+}
+
 live_trigger() {
     # Keep the operator trigger isolated from the traffic and proof checks.
     live_patch=$(kc get rhizacluster conductor -o json |
@@ -132,6 +187,7 @@ live_no_handoff() {
 
 live_cr_ready() {
     kc get rhizaclusters -o json >"$tmp/live-clusters" || exit 1
+    live_cr_read=$(live_clock) || exit 1
     jq -e --arg source "$source_uid" --arg target "$live_target" --arg generation "$live_generation" \
         --arg image "$green_image" --arg phase "$1" '
         def nonblank: type=="string" and test("\\S");
@@ -193,6 +249,10 @@ live_green_ready() {
 
 [ "${image##*@}" != "${green_image##*@}" ]
 [ "$(service_target)" = "$source_uid" ]
+live_blue_name=$(live_deployment_name "$source_uid")
+kc get rhizaclusters -o json >"$tmp/live-clusters"
+live_resources before /dev/null
+live_allow_retirement
 kc get svc conductor -o json >"$tmp/live-service-before" || exit 1
 live_ip=$(jq -er '.spec.clusterIP | select(length>0 and .!="None")' "$tmp/live-service-before")
 service_url="http://conductor:8080$endpoint"
@@ -228,32 +288,48 @@ wait "$live_pid"
 live_pid=
 echo live-blue >>"$tmp/live-ids"
 live_pair live-after
+live_overlap
+live_green_name=$(live_deployment_name "$live_target")
+live_attempt=0
+while :; do
+    live_attempt=$((live_attempt+1))
+    if live_cr_ready final; then break; fi
+    [ "$live_attempt" -lt 60 ] || { echo 'missing successor recoveryHistory or Blue status.retired' >&2; exit 1; }
+    sleep 1
+done
+live_resources retired "$tmp/live-before.json"
+# Confirm both objects disappeared, not merely that DELETE was accepted.
+live_attempt=0
+while :; do
+    live_attempt=$((live_attempt+1))
+    live_cr_ready final || { echo 'lost retirement evidence' >&2; exit 1; }
+    if live_resources cleaned "$tmp/live-retired.json"; then break; fi
+    [ "$live_attempt" -lt 180 ] || { echo 'Blue Deployment/PDB cleanup not confirmed' >&2; exit 1; }
+    sleep 1
+done
 verify_rhiza "$tmp/green-voters.json"
 live_pods=$(jq -er '.items[] | select(.metadata.deletionTimestamp==null) | .metadata.name' "$tmp/green-voters.json")
+printf "%s\n" sync queued >"$tmp/readback-ids"
+cat "$tmp/live-ids" >>"$tmp/readback-ids"
 for pod in $live_pods; do
     echo "green voter $pod"
     forward "$pod" 8080
-    verify sync
-    verify queued
     while IFS= read -r live_id; do
         verify "$live_id"
         http -H "$workspace" "$base$endpoint/exec_$live_id/events" -o "$tmp/live-events"
         jq -e --arg id "exec_$live_id" 'all(.[]; .execution_id==$id) and
             (map(.event_type)|sort)==["execution.requested","execution.started","execution.succeeded"]' \
             "$tmp/live-events" >/dev/null || { echo "unexpected events: $pod $live_id" >&2; exit 1; }
-    done <"$tmp/live-ids"
+    done <"$tmp/readback-ids"
     disconnect
 done
 live_no_handoff
-live_overlap
-for live_attempt in 1 2 3 4 5 6; do
-    if live_cr_ready final; then break; fi
-    [ "$live_attempt" -lt 6 ] || { echo 'missing successor recoveryHistory or Blue status.retired' >&2; exit 1; }
-    sleep 1
-done
 live_final_generation=$(live_service)
 [ "$live_final_generation" = "$live_generation" ] || { echo 'Service generation changed' >&2; exit 1; }
 [ "$(jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]' "$tmp/live-service")" = "$live_target" ]
+mv "$tmp/live-cleaned.json" "$tmp/live-confirmed.json" || exit 1
+live_cr_ready final || { echo "lost retirement evidence after readback" >&2; exit 1; }
+live_resources cleaned "$tmp/live-confirmed.json" || { echo "lost cleanup evidence after readback" >&2; exit 1; }
 jq -e --arg source "$source_uid" --arg target "$live_target" --arg uid "$service_uid" \
     --slurpfile before "$tmp/live-service-before" --slurpfile svc "$tmp/live-service" '
     def ann($key): .metadata.annotations["rhiza.mrchypark.dev/"+$key];
@@ -283,5 +359,5 @@ jq -e --slurpfile verified "$tmp/green-voters.json" '
     def voters: [.items[] | select(.metadata.deletionTimestamp==null) | .metadata.uid] | sort;
     voters == ($verified[0] | voters)' "$tmp/green-final.json" >/dev/null ||
     { echo 'Green voter UIDs changed since result verification' >&2; exit 1; }
-echo "LiveBlueGreen: Service $service_uid $live_ip $source_uid/0 -> $live_target/$live_generation, $(wc -l <"$tmp/live-ids") writes on three voters"
+echo "LiveBlueGreen: Service $service_uid $live_ip $source_uid/0 -> $live_target/$live_generation, $(wc -l <"$tmp/readback-ids") writes on three voters"
 exit 0

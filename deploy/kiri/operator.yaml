@@ -17,6 +17,7 @@ rules:
     resources: [services]
     resourceNames: [conductor]
     verbs: [get, update]
+  # Only kiri-live.sh grants delete, scoped to the verified Blue names.
   - apiGroups: [policy]
     resources: [poddisruptionbudgets]
     verbs: [get, create]

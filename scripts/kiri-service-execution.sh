@@ -25,7 +25,8 @@ case "${CONDUCTOR_TEST_PROFILE-default}" in
         ;;
     *) usage ;;
 esac
-mount= volume=
+mount=''
+volume=''
 case "$mode" in
     normal|delivery_denied|delivery_unauthorized|grant_denied|provider_denied|grant_unavailable|connector_unavailable|consumer_disabled|grant_disconnected|issuer_disconnected) ;;
     role_revoke)
