@@ -3,7 +3,10 @@ package persistence
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -133,7 +136,7 @@ func TestLiveHandoffAdminLog(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	})
 	handler := logHandoffAdmin(next, log.New(&buf, "", 0))
-	for _, path := range []string{"/recovery/probe", "/v1/workspaces/ws-local/executions", "/recovery/drain", "/recovery/drain-abort", "/recovery/handoff"} {
+	for _, path := range []string{"/recovery/probe", "/recovery/drain", "/recovery/drain-abort", "/recovery/handoff"} {
 		buf.Reset()
 		req := httptest.NewRequest(http.MethodPost, path+"?q=private", strings.NewReader("private"))
 		req.Header.Set("Authorization", "Bearer private")
@@ -142,7 +145,7 @@ func TestLiveHandoffAdminLog(t *testing.T) {
 		if w.Code != http.StatusForbidden {
 			t.Fatal("response status changed")
 		}
-		if path == "/recovery/probe" || path == "/v1/workspaces/ws-local/executions" {
+		if path == "/recovery/probe" {
 			if buf.Len() != 0 {
 				t.Error("unexpected non-admin log")
 			}
@@ -152,5 +155,54 @@ func TestLiveHandoffAdminLog(t *testing.T) {
 		if len(lines) != 2 || !strings.HasPrefix(lines[0], path+" start=") || !strings.HasPrefix(lines[1], path+" end=") || !strings.HasSuffix(lines[1], " status=403") || strings.Contains(buf.String(), "private") {
 			t.Errorf("unexpected admin log for %s", path)
 		}
+	}
+}
+
+func TestLiveHandoffExecutionLog(t *testing.T) {
+	const path = "/v1/workspaces/private-id/executions"
+	probe := strings.Repeat("a9", 16)
+	digest := sha256.Sum256([]byte(probe))
+	prefix := "handoff execution probe=" + hex.EncodeToString(digest[:]) + " received="
+	check := func(method, target string, wantLog bool, probes ...string) {
+		t.Helper()
+		var buf bytes.Buffer
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if wantLog {
+				ts, err := time.Parse(time.RFC3339Nano, strings.TrimSuffix(strings.TrimPrefix(buf.String(), prefix), "\n"))
+				if err != nil || buf.String() != prefix+ts.UTC().Format(time.RFC3339Nano)+"\n" {
+					t.Error("expected only the probe digest and UTC receipt timestamp before dispatch")
+				}
+			}
+			w.WriteHeader(http.StatusAccepted)
+			io.Copy(w, r.Body)
+		})
+		handler := logHandoffAdmin(next, log.New(&buf, "", 0))
+		req := httptest.NewRequest(method, target+"?q=private-query", strings.NewReader("private-body"))
+		req.Header.Set("Authorization", "Bearer private-header")
+		for _, value := range probes {
+			req.Header.Add("X-Conductor-Handoff-Probe", value)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusAccepted || w.Body.String() != "private-body" {
+			t.Error("execution response changed")
+		}
+		if !wantLog && buf.Len() != 0 || wantLog && strings.Count(buf.String(), "\n") != 1 {
+			t.Errorf("unexpected log count for %s %s", method, target)
+		}
+	}
+	check("POST", path, true, probe)
+	check("POST", path, false)
+	check("POST", path, false, probe, probe)
+	check("POST", path, false, probe, "")
+	for _, invalid := range []string{"", probe[:31], probe + "0", strings.ToUpper(probe), "g" + probe[1:], " " + probe, probe + "," + probe} {
+		check("POST", path, false, invalid)
+	}
+	for _, tc := range []struct{ method, target string }{
+		{"GET", path}, {"PUT", path}, {"DELETE", path},
+		{"POST", path + "/"}, {"POST", path + "/run"}, {"POST", "/v1/workspaces//executions"},
+		{"POST", "/v1/workspaces/a/b/executions"}, {"POST", "/other/executions"},
+	} {
+		check(tc.method, tc.target, false, probe)
 	}
 }

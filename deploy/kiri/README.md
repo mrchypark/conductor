@@ -4,10 +4,13 @@
 
 ### Operator v0.1.12 — 2027-01-02, isolated Kiri
 
+These synthetic tests switch image digests using a config label and the
+same application layers. They do not test a binary or schema migration.
+
 **Passed.** Core v0.57.1, operator/init and chart 0.1.12, linux/arm64
 Conductor S3 manifest `sha256:09a88a381f7981280e9786d589a618072c7de1e6da6177bf56cab06c581dac2a`.
 Green reused the same application layers with a new config label and digest.
-The Service kept its UID and ClusterIP. A POST overlapped drain, the
+The Service kept its UID and ClusterIP. A client interval overlapped drain, the
 slowest POST took 7.815 s including kubectl, and a direct POST to Blue
 after cutover returned 200. Each Green voter verified 24 distinct results
 and exactly one requested, started and succeeded event per execution.
@@ -60,12 +63,21 @@ operator/init v0.1.12 (chart 0.1.12). Require matching Service cutover
 evidence and a recorded successor recovery in addition to the HTTP and
 per-voter checks.
 
+The live script sends a fresh random `X-Conductor-Handoff-Probe` for
+each synthetic execution. Only a matching successful response qualifies.
+On one Blue Pod the receipt timestamp must fall after successful drain
+and before a successful handoff starts. Logs contain a hash of the probe,
+not its value, request data or credentials. Client timings include exec
+overhead and are not used as server timestamps.
+
 Set `CONDUCTOR_LIVE_HANDOFF=true` on the embedded managed listener. No separate
 gateway or handoff ConfigMap is needed. The handler waits up to 90 s, with
 32 pending requests and a 5 MiB body limit per request. Keep admin POSTs
 to `/recovery/drain`, `/recovery/drain-abort` and `/recovery/handoff` off
-public ingress. Isolate Secret access in the test namespace; only the
-operator and managed runtime should have the admin credential. Use synthetic
+public ingress. The live test Role requires `get` and `create` on `secrets`
+only in a dedicated, temporary namespace for that run. Bind the Role there;
+never grant these permissions cluster-wide or in a shared namespace. Only
+the operator and managed runtime should have the admin credential. Use synthetic
 traffic only: HTTP drain does not stop workers, callbacks or scheduled jobs
 from producing external effects.
 
@@ -396,8 +408,10 @@ three ready voters, but did not prove injection under host pressure.
 Neither run establishes stale-writer rejection.
 
 To isolate API traffic on Kiri, use an ephemeral privileged K3s container
-with its own kubeconfig. This does not isolate CPU or RAM. It copies only
-Chaos Mesh schemas from shared Kiri, not CR instances. Helm and yq v4
+with its own kubeconfig. This does not isolate CPU or RAM. Only `dr` and
+`ha-isolated` copy Chaos Mesh schemas from shared Kiri (not CR instances)
+and seed Chaos Mesh images. `live` requires neither the Chaos Mesh API
+nor its images. Helm and yq v4
 extract the RhizaCluster CRD from the pinned OCI chart into the private
 cluster. Optional cache source: kiri-k8s.
 Run only one test at a time on a host with spare capacity.

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -512,11 +513,21 @@ func liveHandoffOptions() managedruntime.LiveHandoffOptions {
 	}
 }
 
+var handoffProbePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 func logHandoffAdmin(next http.Handler, logger *log.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/recovery/drain", "/recovery/handoff", "/recovery/drain-abort":
 		default:
+			if rest, ok := strings.CutPrefix(r.URL.Path, "/v1/workspaces/"); ok && r.Method == http.MethodPost {
+				if id, tail, _ := strings.Cut(rest, "/"); id != "" && id != "." && id != ".." && tail == "executions" {
+					probes := r.Header.Values("X-Conductor-Handoff-Probe")
+					if len(probes) == 1 && handoffProbePattern.MatchString(probes[0]) {
+						logger.Printf("handoff execution probe=%x received=%s", sha256.Sum256([]byte(probes[0])), time.Now().UTC().Format(time.RFC3339Nano))
+					}
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}

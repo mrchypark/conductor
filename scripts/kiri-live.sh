@@ -39,9 +39,6 @@ live_request() {
     fi
     jq -e --arg id "$live_id" '.id==("exec_"+$id) and .status=="succeeded" and .output.marker==$id' \
         "$tmp/live-response" >/dev/null || { echo "$live_method $live_id invalid result" >&2; exit 1; }
-    if [ "$live_method" = POST ]; then
-        printf '{"id":"%s","start":%s,"finish":%s}\n' "$live_id" "$live_start" "$live_end" >>"$tmp/live-posts"
-    fi
 }
 
 live_pair() {
@@ -49,7 +46,11 @@ live_pair() {
     live_body=$(jq -nc --arg id "$live_id" '{execution_request_id:$id,workspace_id:"ws-local",
         handler:"payload.echo",handler_version:"1",operation:"echo",actor:{type:"service",id:"proof"},
         idempotency_key:$id,input:{marker:$id}}')
-    live_request POST "$service_url" --header 'Content-Type: application/json' --post-data "$live_body"
+    live_probe=$(openssl rand -hex 16)
+    live_request POST "$service_url" --header 'Content-Type: application/json' \
+        --header "X-Conductor-Handoff-Probe: $live_probe" --post-data "$live_body"
+    live_hash=$(printf '%s' "$live_probe" | openssl dgst -sha256 -r)
+    printf '%s exec_%s\n' "${live_hash%% *}" "$live_id" >>"$tmp/live-probes"
     live_request GET "$service_url/exec_$live_id"
     echo "$live_id" >>"$tmp/live-ids"
     echo "POST/GET $live_id HTTP 200"
@@ -64,28 +65,55 @@ live_traffic() {
 }
 
 live_overlap() {
-    # Keep only the Kubernetes timestamp and operation, never the log payload.
+    # Serial POSTs must all succeed in live_request. Client elapsed time includes
+    # exec setup/teardown; only the server can place receipt inside this window.
+    : >"$tmp/live-times"
     for live_old in $pods; do
-        { kc logs "$live_old" -c conductor --timestamps 2>/dev/null || echo LOG_READ_FAILED; } |
-            awk '
+        { kc logs "$live_old" -c conductor 2>/dev/null || echo LOG_READ_FAILED; } |
+            LC_ALL=C awk -v pod="$live_old" '
+                # Pad UTC fractions for exact lexical comparison down to 1 ns.
+                function stamp(field, t, frac) {
+                    t = substr(field, index(field, "=") + 1)
+                    if (t !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$/) return ""
+                    frac = substr(t, 21)
+                    sub(/Z$/, "", frac)
+                    return substr(t, 1, 19) "." substr(frac "000000000", 1, 9) "Z"
+                }
+                FILENAME != "-" {success[$1] = $2; next}
                 /^LOG_READ_FAILED$/ {exit 1}
-                /\/recovery\/(drain|handoff) end=[^ ]+ status=2[0-9][0-9]([^0-9]|$)/ {
-                    print $1, ($0 ~ /\/recovery\/drain end=/ ? "drain" : "handoff")
-                }' >>"$tmp/live-times" || { echo "cannot read Blue logs: $live_old" >&2; exit 1; }
+                /(^|[[:space:]])\/recovery\/(drain|drain-abort) / {
+                    drain = received = start = ""
+                    if (NF >= 3 && $(NF-2)=="/recovery/drain" && $(NF-1) ~ /^end=/ && $NF ~ /^status=2[0-9][0-9]$/)
+                        drain = stamp($(NF-1))
+                    next
+                }
+                drain && /(^|[[:space:]])handoff execution probe=[0-9a-f]{64} received=[^ ]+$/ {
+                    hash = substr($(NF-1), 7)
+                    t = stamp($NF)
+                    if (hash in success && t > drain && (!received || t < received)) {
+                        received = t
+                        id = success[hash]
+                    }
+                    next
+                }
+                /(^|[[:space:]])\/recovery\/handoff start=/ {
+                    start = stamp($NF)
+                    if (!received || start <= received || $NF !~ /^start=/) start = ""
+                    window = drain " " received " " start " " id
+                    # Consume this window even if the handoff fails or retries.
+                    drain = received = ""
+                    next
+                }
+                /(^|[[:space:]])\/recovery\/handoff end=/ {
+                    finish = stamp($(NF-1))
+                    if (start && finish >= start && $(NF-1) ~ /^end=/ && $NF ~ /^status=2[0-9][0-9]$/)
+                        print pod, window, finish
+                    drain = received = start = ""
+                }' "$tmp/live-probes" - >>"$tmp/live-times" || { echo "cannot read Blue logs: $live_old" >&2; exit 1; }
     done
-    jq -Rne --slurpfile posts "$tmp/live-posts" '
-        # fromdateiso8601 accepts whole seconds only. Add the RFC3339 fraction back.
-        [inputs | capture("^(?<sec>[^.Z]+)(?<frac>[.][0-9]+)?Z (?<op>drain|handoff)$") |
-            {op, t:((.sec+"Z"|fromdateiso8601) + ("0"+(.frac // "")|tonumber))}] as $events |
-        ($events | map(select(.op=="drain").t) | min) as $drain |
-        ($events | map(select(.op=="handoff").t) | min) as $handoff |
-        if $drain==null or $handoff==null or $drain >= $handoff then
-            error("missing or unordered Blue drain/handoff timestamps")
-        else
-            first($posts[] | select((.id|test("^live-[0-9]+$")) and .start < $handoff and .finish > $drain)) //
-                error("no live POST overlapped Blue drain/handoff")
-            | {drain:$drain,handoff:$handoff,post:.}
-        end' "$tmp/live-times"
+    jq -Rne 'first(inputs | split(" ") |
+        {pod:.[0], drain:.[1], received:.[2], handoff_start:.[3], execution_id:.[4], handoff_end:.[5]}) //
+        error("no Blue Pod received a POST between successful drain and handoff start with successful handoff")' "$tmp/live-times"
 }
 
 live_service() {
@@ -131,11 +159,12 @@ live_cr_ready() {
                $history[0].anchor!=.status.authority.evidence.Anchor then
             error("history anchor missing or mismatched with Green evidence.Anchor")
           elif ($history[0].completedAt|utc|not) then error("history completedAt must be a UTC timestamp")
+          elif $phase=="final" and ($blue[0].status.retired|not) then "" | halt_error(10)
           else . end
         | {name:.metadata.name,uid:.metadata.uid,generation:.status.authority.generation,
            recoveryHistoryEntries:($history|length)}' "$tmp/live-clusters" || {
         live_rc=$?
-        # No matching CR yet at cutover, or no history yet at final verification.
+        # History and Blue retirement can lag behind cutover.
         case $1:$live_rc in
             cutover:4|final:10) return 1 ;;
             final:4) echo 'missing active Green CR' >&2; exit 1 ;;
@@ -145,23 +174,27 @@ live_cr_ready() {
 }
 
 live_green_ready() {
-    kc get pods -l "$live_selector" -o json >"$tmp/green-voters.json" || exit 1
+    live_green_file=${1:-"$tmp/green-voters.json"}
+    kc get pods -l "$live_selector" -o json >"$live_green_file" || exit 1
     kc get endpointslices -l kubernetes.io/service-name=conductor -o json >"$tmp/live-slices" || exit 1
     jq -e --arg image "$green_image" --arg digest "${green_image##*@}" --arg uid "$service_uid" \
         --slurpfile slices "$tmp/live-slices" --slurpfile blue "$tmp/voters.json" '
         [.items[] | select(.metadata.deletionTimestamp==null)] as $green |
-        ($green|length)==3 and all($green[];
+        ($green|length)==3 and ($green | map(.metadata.uid) | unique | length)==3 and all($green[];
+            (.metadata.uid | type=="string" and length>0) and
+            any(.status.conditions[]?; .type=="Ready" and .status=="True") and
             (.metadata.uid as $id | all($blue[0].items[]; .metadata.uid!=$id)) and
             any(.spec.containers[]; .name=="conductor" and .image==$image) and
             any(.status.containerStatuses[]?; .name=="conductor" and .ready and (.imageID|endswith($digest)))) and
-        all($slices[0].items[]; any(.metadata.ownerReferences[]?; .uid==$uid)) and
+        all($slices[0].items[]; .metadata.deletionTimestamp==null and any(.metadata.ownerReferences[]?; .uid==$uid)) and
         ([$slices[0].items[].endpoints[]? | select(.conditions.ready==true) | .targetRef.uid] | unique)
-            == ($green | map(.metadata.uid) | sort)' "$tmp/green-voters.json" >/dev/null
+            == ($green | map(.metadata.uid) | sort)' "$live_green_file" >/dev/null
 }
 
 [ "${image##*@}" != "${green_image##*@}" ]
 [ "$(service_target)" = "$source_uid" ]
-live_ip=$(kc get svc conductor -o json | jq -er '.spec.clusterIP | select(length>0 and .!="None")')
+kc get svc conductor -o json >"$tmp/live-service-before" || exit 1
+live_ip=$(jq -er '.spec.clusterIP | select(length>0 and .!="None")' "$tmp/live-service-before")
 service_url="http://conductor:8080$endpoint"
 live_no_handoff
 live_pair live-before
@@ -211,15 +244,44 @@ for pod in $live_pods; do
     done <"$tmp/live-ids"
     disconnect
 done
-live_final_generation=$(live_service)
-[ "$live_final_generation" = "$live_generation" ] || { echo 'Service generation changed' >&2; exit 1; }
-[ "$(jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]' "$tmp/live-service")" = "$live_target" ]
 live_no_handoff
 live_overlap
 for live_attempt in 1 2 3 4 5 6; do
     if live_cr_ready final; then break; fi
-    [ "$live_attempt" -lt 6 ] || { echo 'missing successor recoveryHistory' >&2; exit 1; }
+    [ "$live_attempt" -lt 6 ] || { echo 'missing successor recoveryHistory or Blue status.retired' >&2; exit 1; }
     sleep 1
 done
+live_final_generation=$(live_service)
+[ "$live_final_generation" = "$live_generation" ] || { echo 'Service generation changed' >&2; exit 1; }
+[ "$(jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]' "$tmp/live-service")" = "$live_target" ]
+jq -e --arg source "$source_uid" --arg target "$live_target" --arg uid "$service_uid" \
+    --slurpfile before "$tmp/live-service-before" --slurpfile svc "$tmp/live-service" '
+    def ann($key): .metadata.annotations["rhiza.mrchypark.dev/"+$key];
+    def hex64: type=="string" and test("^[0-9a-f]{64}\\z");
+    def changed($key): ($svc[0]|ann($key)) as $v | ($v|hex64) and $v!=($before[0]|ann($key));
+    def utc:
+        type=="string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+]00:00)\\z") and
+        (.[0:19]+"Z" | try (. == (fromdateiso8601 | todateiso8601)) catch false);
+    (.items[] | select(.metadata.uid==$source)) as $blue
+    | (.items[] | select(.metadata.uid==$target)) as $green
+    | ($green | ann("recovery-source")) as $id
+    | $blue.status.authority.transition as $t
+    | $before[0].metadata.uid==$uid and $svc[0].metadata.uid==$uid and changed("recovery-cutover") and
+      (if $svc[0].metadata.annotations | has("rhiza.mrchypark.dev/recovery-source")
+       then ($svc[0]|ann("recovery-source"))==$source else changed("embedded-guard-armed") end) and
+      ($id|hex64) and ($green|ann("recovery-parent"))==$blue.metadata.name and
+      ($green|ann("recovery-parent-uid"))==$source and
+      $green.metadata.name==("rhiza-dr-"+$id[:40]) and
+      $green.spec.runtimeProfileRef.name==("rhiza-profile-"+$id[:40]) and
+      $t.serviceUID==$uid and $t.targetClusterUID==$target and
+      ($t.targetAssignment | type=="string" and test("\\S")) and
+      $t.targetAssignment==$green.status.applicationInit.plan.assignmentID and
+      $blue.status.retired.successorUID==$target and ($blue.status.retired.retiredAt|utc)
+' "$tmp/live-clusters" >/dev/null || { echo 'invalid Service or Blue/Green cutover evidence' >&2; exit 1; }
+live_green_ready "$tmp/green-final.json" || { echo 'final Green Pods or endpoints not ready' >&2; exit 1; }
+jq -e --slurpfile verified "$tmp/green-voters.json" '
+    def voters: [.items[] | select(.metadata.deletionTimestamp==null) | .metadata.uid] | sort;
+    voters == ($verified[0] | voters)' "$tmp/green-final.json" >/dev/null ||
+    { echo 'Green voter UIDs changed since result verification' >&2; exit 1; }
 echo "LiveBlueGreen: Service $service_uid $live_ip $source_uid/0 -> $live_target/$live_generation, $(wc -l <"$tmp/live-ids") writes on three voters"
 exit 0

@@ -68,13 +68,15 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Only GET schema/discovery endpoints with the inherited kubeconfig. The
-# namespace-scoped Chaos Mesh manager starts watches for all its controllers.
+# Only GET schema/discovery endpoints with the inherited kubeconfig.
 shared_schema() { kubectl --context kiri --request-timeout=20s get --raw "$1"; }
-shared_schema /apis/chaos-mesh.org/v1alpha1 >"$tmp/discovery"
-jq -er '[.resources[].name | select(test("^[a-z][a-z0-9]*$"))] | unique |
-    select(index("podchaos") and index("remoteclusters")) | .[] + ".chaos-mesh.org"' \
-    "$tmp/discovery" >"$tmp/names"
+if [ "$KIRI_CHECK" != live ]; then
+    # The namespace-scoped Chaos Mesh manager watches all its controllers.
+    shared_schema /apis/chaos-mesh.org/v1alpha1 >"$tmp/discovery"
+    jq -er '[.resources[].name | select(test("^[a-z][a-z0-9]*$"))] | unique |
+        select(index("podchaos") and index("remoteclusters")) | .[] + ".chaos-mesh.org"' \
+        "$tmp/discovery" >"$tmp/names"
+fi
 # Pin the rhiza-operator 0.1.12 OCI manifest, not the shared cluster's schema.
 chart=oci://ghcr.io/mrchypark/charts/rhiza-operator@sha256:db2cf450706888ee05343b18a9ee097432a76f245017acfead1557bb19ce0eef
 valid_id "${chart##*@sha256:}" || fail 'invalid Rhiza chart digest'
@@ -133,6 +135,13 @@ uid=$(inside kubectl get ns kube-system -o jsonpath='{.metadata.uid}')
 [ -n "$uid" ] && [ "$(proof get ns kube-system -o jsonpath='{.metadata.uid}')" = "$uid" ] ||
     fail 'private cluster identity mismatch'
 
+# The API can be ready before containerd registers its CRI image service.
+for attempt in $(seq 1 60); do
+    if inside crictl --timeout=3s images -q >/dev/null 2>&1; then break; fi
+    [ "$attempt" -lt 60 ] || fail 'private CRI image service not ready'
+    sleep 2
+done
+
 # Conductor itself is pushed by kiri-ha.sh. Seed only its pinned dependencies.
 cache=${KIRI_CACHE_CONTAINER:-}
 if [ -n "$cache" ]; then
@@ -154,7 +163,10 @@ seed() {
     fi
 }
 jq -er '.InitImage' deploy/kiri/runtime.json >"$tmp/images"
-awk '$1=="image:" {print $2}' deploy/kiri/registry.yaml deploy/kiri/floci.yaml deploy/kiri/chaos.yaml >>"$tmp/images"
+awk '$1=="image:" {print $2}' deploy/kiri/registry.yaml deploy/kiri/floci.yaml >>"$tmp/images"
+if [ "$KIRI_CHECK" != live ]; then
+    awk '$1=="image:" {print $2}' deploy/kiri/chaos.yaml >>"$tmp/images"
+fi
 while IFS= read -r ref; do
     case $ref in
         registry@*) ref=docker.io/library/$ref ;;
