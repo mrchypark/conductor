@@ -8,7 +8,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 COPY cmd/ cmd/
 COPY internal/ internal/
-# Rhiza v0.57.0 is pure Go; no CGO or native runtime libraries are needed.
+# Released profile: Rhiza Core v0.57.1 / operator v0.1.12 (chart 0.1.12).
+# Rhiza needs no CGO or native runtime libraries.
 # Pass GO_TAGS to opt in to object-store backends (s3, gcs, azure) or Bento
 # protocol connectors (bento, bento_sql, bento_redis, bento_kafka, bento_nats,
 # bento_amqp, bento_mongodb, bento_sftp, bento_elasticsearch).

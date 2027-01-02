@@ -180,11 +180,15 @@ document for the runtime constraints.
 ## Persistence, HA, and migration
 
 For operator-managed HA, see the [Kiri Embedded GuardOnly profile](deploy/kiri/README.md).
-With Rhiza Core v0.57.0 and operator v0.1.10 (chart 0.1.10), Conductor hosts managed SQL and answers operator
+With Rhiza Core v0.57.1 and operator v0.1.12 (chart 0.1.12), Conductor hosts managed SQL and answers operator
 challenges on `/recovery/probe` on its application listener. Allow the operator
 to reach this path directly; do not expose it through public ingress. The probe
 uses Rhiza authentication and a fresh nonce, not application credentials or
 `/readyz`. Standalone and remote SQL clients do not serve this probe.
+
+[Kiri live handoff](deploy/kiri/README.md#livebluegreen-667) requires
+explicit `CONDUCTOR_LIVE_HANDOFF=true`. Keep it disabled on the previous operator v0.1.11:
+the successor failed to record the planned recovery even after HTTP cutover.
 
 Container images are published per object-store backend: `conductor:<version>`
 (standalone, no object-store SDKs), `conductor:<version>-s3`,
