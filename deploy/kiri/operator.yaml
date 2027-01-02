@@ -60,5 +60,7 @@ spec:
   serviceAccountName: operator
   containers:
     - name: operator
+      resources: {requests: {cpu: 250m, memory: 32Mi}}
       image: RHIZA_IMAGE
+      env: [{name: GOMAXPROCS, value: "2"}]
       args: ["-namespace=NS_ID", "-watch-namespaces=NS_ID", "-poll-interval=2s"]

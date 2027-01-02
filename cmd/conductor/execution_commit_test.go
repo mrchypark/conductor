@@ -26,6 +26,43 @@ func TestSealedArchiveHTTP(t *testing.T) {
 	}
 }
 
+func TestExecutionQuorumHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		status  int
+		message string
+	}{
+		{"direct", rhiza.ErrQuorumUnavailable, http.StatusServiceUnavailable, "storage unavailable"},
+		{"wrapped", fmt.Errorf("submission: %w", rhiza.ErrQuorumUnavailable), http.StatusServiceUnavailable, "storage unavailable"},
+		{"invalid input", errors.New("invalid input"), http.StatusBadRequest, "invalid input"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeExecutionError(rec, tc.err)
+			var body struct{ Error string }
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != tc.status || body.Error != tc.message {
+				t.Fatalf("unexpected response: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	t.Run("commit unknown takes precedence", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		writeExecutionError(rec, errors.Join(rhiza.ErrQuorumUnavailable, rhiza.ErrCommitUnknown))
+		var body struct {
+			Error struct {
+				Class     string
+				Retryable *bool
+			}
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusServiceUnavailable ||
+			body.Error.Class != "commit_unknown" || body.Error.Retryable == nil || *body.Error.Retryable {
+			t.Fatalf("unexpected response: %d %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
 func TestExecutionUnknownHTTP(t *testing.T) {
 	const submission = `{"execution_request_id":"r","idempotency_key":"key","handler":"demo","handler_version":"1","operation":"demo","input":{},"retry_policy":{"max_attempts":3}}`
 	const events = `{"events":[{"id":"evt","name":"demo","idempotency_key":"key","data":{"_execution":{"workspace_id":"ws","execution_request_id":"r","task_id":"task"}}}]}`

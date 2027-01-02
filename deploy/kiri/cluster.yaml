@@ -16,6 +16,10 @@ spec:
         containers:
           - name: conductor
             image: IMAGE_REF
+            # Local test only: reserve room for both three-voter generations.
+            resources:
+              requests: {cpu: 250m, memory: 128Mi, ephemeral-storage: 256Mi}
+              limits: {cpu: "1", memory: 2Gi, ephemeral-storage: 8Gi}
             env:
               - name: CONDUCTOR_WORKER_ID
                 valueFrom:

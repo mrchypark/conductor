@@ -8,8 +8,10 @@ spec:
   containers:
     - name: registry
       image: registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+      volumeMounts: [{name: data, mountPath: /var/lib/registry}]
       env:
         - {name: REGISTRY_HTTP_RELATIVEURLS, value: "true"}
+  volumes: [{name: data, emptyDir: {}}]
 ---
 apiVersion: v1
 kind: Service

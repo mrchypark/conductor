@@ -1,20 +1,20 @@
 # Kiri: Conductor / Rhiza Core v0.57.0 Embedded NoPVC
 
-Use a fresh, isolated namespace only. The operator v0.1.8 linux/arm64 and amd64 OCI index
+Use a fresh, isolated namespace only. The operator v0.1.10 linux/arm64 and amd64 OCI index
 is pinned in runtime.json at
-`sha256:0925789631914b6eb31e2230c8fc27026bf34d0bdf28edaa0385de3811c687db`. Operator and init share
+`sha256:15874a016edd02688ff944788b2be1c42adc9a8e1676cb7d340e3eee07774edc`. Operator and init share
 that digest. The immutable runtime Secret pins top-level `WriterImage` to
 the exact Conductor OCI digest. No SQLSecret, SQL proxy or second listener.
 
 Use the Core v0.57.0 Go module and the v1alpha2 RhizaCluster CRD from
-operator chart 0.1.8 (appVersion v0.1.8, chart manifest
-`sha256:6bb20fafde0f0ec8ddb17b0843eda6d64c786df6bf4c409378592a958d30cff2`).
+operator chart 0.1.10 (appVersion v0.1.10, chart manifest
+`sha256:4925f3577082b94d7185f65d51e2dcf9624440f5e2d5387816224da33f81b8c1`).
 The script runs its own operator Pod; it does not install the chart or CRD.
 Inspect the releases without contacting a cluster:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.1.8
-helm show chart oci://ghcr.io/mrchypark/charts/rhiza-operator --version 0.1.8
+docker buildx imagetools inspect ghcr.io/mrchypark/rhiza-operator:v0.1.10
+helm show chart oci://ghcr.io/mrchypark/charts/rhiza-operator --version 0.1.10
 ```
 
 Static checks do not establish live HA or DR; historical results below retain their original versions.
@@ -40,7 +40,9 @@ shellcheck scripts/kiri*.sh
 ```
 
 Run from the Conductor root. Each command owns a new disposable namespace.
-No existing resource is updated. Only the explicit ha-isolated mode creates temporary cluster RBAC.
+No existing resource is updated. Both ha-isolated and dr create temporary
+cluster RBAC to read Chaos Mesh remote cluster metadata. Pod mutation is
+restricted to the selected voters in the trial namespace.
 The local Kiri node must support loopback NodePort pulls. The script uses
 Buildx builder `kiri-build`, kubectl context `kiri`, curl with AWS SigV4,
 jq, openssl, tar and shasum. An optional first argument is a trusted,
@@ -49,6 +51,7 @@ single-platform linux/arm64 OCI tar from BuildKit without attestations.
 ```sh
 KIRI_CHECK=baseline scripts/kiri-ha.sh
 KIRI_CHECK=ha scripts/kiri-ha.sh
+KIRI_CHECK=ha-isolated scripts/kiri-ha.sh
 KIRI_CHECK=dr scripts/kiri-ha.sh
 ```
 
@@ -66,11 +69,16 @@ credentials. This is not a cloud-provider contract suite or a durable backup.
   voter, with a 60-second injection deadline. It requires injection evidence,
   verifies a survivor, then checks old and new writes on the replacement.
   No kubectl deletion fallback. This tests one replica, not a node failure.
+  **ha-isolated** uses a dedicated Chaos Mesh controller for the same test.
 - **dr** verifies `automaticRecovery: "A"` guard arming on the independent
   conductor Service (`rhiza.mrchypark.dev/embedded-guard-armed`), then triggers
-  quorum-loss auto-recovery and checks that the same Service UID switches to a
+  quorum loss via Chaos Mesh pod-kill on two named voters. A temporary
+  namespace Pod quota blocks replacements until the recovery CR exists and
+  the two voters have been absent for at least 60 seconds. The quota is
+  then removed to allow target scheduling. The test checks injection records and
+  loss of readiness on the live survivor, then checks the same Service UID switches to a
   new cluster UID at generation zero, verifies restored and fresh results on
-  three target voters, and confirms stale writers are rejected. The separate
+  three target voters, and confirms the surviving old writer rejects new writes. The separate
   scripts/kiri-dr.sh and dr/ fixtures remain reference-host SQL experiments.
 
 Exit 0 means the selected checks passed, 1 (or another tool error) is failure,
@@ -216,3 +224,106 @@ run, not a pass on retry. All four namespace names and their corresponding
 ClusterRoleBinding and ClusterRole names were independently checked absent
 on kiri. No matching port-forward remained; local staging directories and
 OCI archives were removed.
+
+## Kiri verification — 2027-01-01 KST
+
+Conductor v0.12.1-s3, linux/arm64 manifest
+`sha256:70da17901e6eb97a942eea915ba08d724bddad797d04c3d6ee9aa2bf9711acc7`,
+Core v0.57.0, operator v0.1.10. One 3-vCPU Kiri node, existing shared
+v1alpha2 CRD (not upgraded to the chart's newer schema). Test-only CPU
+requests accommodate six voters during recovery; these are not production
+sizing recommendations.
+
+- HA passed in `conductor-proof-2265b1fe4916`: sync 200 and queued 202,
+  three readers, 78 archive objects, one successful Chaos Mesh injection,
+  survivor accepted recovered 202, three ready again. Replacement 8bp5j
+  returned all three successful markers. This is voter loss, not node loss.
+- DR incomplete. Image substitution triggered the writer identity check.
+  With two named pod-kills and a temporary Pod quota, the surviving voter
+  returned 503 on readiness. In `conductor-proof-2d50d6fb303d` the operator
+  created a new recovery target, the quota was released after 61 seconds,
+  and target logs showed checkpoint recovery. No guarded Service cutover
+  was established before the timeout. A separate retry lost contact with
+  the chaos controller. The script now removes the one-shot experiment
+  before releasing the quota. Do not infer recovered application data or
+  stale writer fencing from target creation alone.
+- K3s also restarted during Kine compaction with a transaction commit
+  error, including outside fault injection. The local control-plane CPU
+  weight was adjusted at runtime; it does not survive a K3s restart.
+
+### Kiri resize follow-up (2027-01-02 KST)
+
+The same node retained its UID after the VM changed to 6 vCPU / 8 GiB.
+K3s v1.37.1-k3s1 still exited twice during Kine compaction (00:26 and
+00:42 KST, transaction commit failure). After restart, five consecutive
+compactions completed with a temporary K3s CPU weight of 500. The weight
+was reset to 100. Metrics availability varied under load. This is not
+evidence of a durable control-plane fix.
+
+- In `conductor-proof-5d223ddf107c`, two Chaos Mesh pod kills and a
+  61-second quota hold led to automatic Service cutover to target
+  `94f27483-c424-4e65-8155-84b8c914c5f0`. Three target readers verified
+  both pre-fault markers and the post-restore write (202). The old voter
+  returned 400, not the required storage 503. The 404 check did not run.
+  The probe now uses a fixed short marker and reports unexpected errors.
+  In `conductor-proof-961c78f3a524` cutover timed out before that probe.
+  **DR fencing remains unverified.**
+- The resized HA runs hit startup and registry timeouts before injection.
+  The earlier single-voter result is not a pass for this configuration.
+
+### CPU contention investigation (2027-01-02 KST)
+
+Before starting Conductor, a 21-second sample on the shared Kiri API
+counted 1,064 RhizaCluster GETs out of 1,244 requests. K3s consumed
+52.5 CPU-seconds; the six-core node reported 84–87% utilization.
+These counters identify the resource, not the callers. On the Mac,
+11:27:43–11:28:08, vm_stat recorded 287,833 pages swapped in and
+285,496 out (16 KiB pages). The guest alone cannot show host swapping.
+
+Shared run `conductor-proof-a6380280f961` confirmed two injected losses,
+but the operator lost its lease and no cutover was proven. Kine exited
+during compaction. The isolated run `conductor-proof-2d36e865acbe` got
+three ready voters, but did not prove injection under host pressure.
+Neither run establishes stale-writer rejection.
+
+To isolate API traffic on Kiri, use an ephemeral privileged K3s container
+with its own kubeconfig. This does not isolate CPU or RAM. It reads shared
+CRD schemas, not CR instances. Optional cache source: kiri-k8s.
+Run only one test at a time on a host with spare capacity.
+
+```sh
+KIRI_CACHE_CONTAINER=kiri-k8s KIRI_CHECK=ha-isolated scripts/kiri-proof-cluster.sh /path/to/image.tar
+KIRI_CACHE_CONTAINER=kiri-k8s KIRI_CHECK=dr scripts/kiri-proof-cluster.sh /path/to/image.tar
+```
+
+### Successful shared Kiri retest (2027-01-02, 12:05–12:10 KST)
+
+This supersedes the incomplete embedded HA/DR attempts above for the local
+build only. Single 6-vCPU / 8-GiB Kiri node, Core v0.57.0, operator/init
+v0.1.10, existing shared CRDs, Floci S3, Chaos Mesh. After removal of four
+old test namespaces the idle RhizaCluster GET counter was unchanged for
+16 seconds. This is an aggregate observation, not per-caller attribution.
+K3s restarted again during the build window; its restart count stayed at
+13 across both final runs. The Kine failure is not a proven permanent fix.
+
+The v0.12.1-s3 baseline in `conductor-proof-cd853dd9dbdf` returned HTTP 400
+with `QuePaxa quorum unavailable` for the old voter. The local build maps
+that storage error to 503, preserving commit-unknown precedence. Both
+final runs used the linux/arm64 manifest
+`sha256:534b13e3a5b4db8e3ccd5b102a8749c455c17f6333ab12042a2cbf2c68c51728`.
+
+- DR (`conductor-proof-04899e18d10a`, exit 0): two named Pod kills,
+  original survivor live but not ready, 61-second quota hold. The original
+  Service switched automatically to generation 0 of cluster
+  `920db3f6-4aa4-4149-8a51-0966c183d3f4`. Three restored readers returned
+  both old markers and a new successful marker following a 202. A direct
+  POST to the unchanged old container returned 503 `storage unavailable`.
+  All three new readers returned 404 `execution not found` for that ID and
+  still returned the new successful marker. This establishes rejection at
+  the application boundary with lost quorum, not fencing of a separate
+  surviving quorum or proof of a particular internal rejection stage.
+- HA (`conductor-proof-5ab58240aa53`, exit 0): one successful Pod kill,
+  survivor accepted 202, replacement gs94t → fnfcx, three ready and all
+  three markers present on the replacement. This tests voter, not node loss.
+- Both namespaces, temporary cluster RBAC and PodChaos were gone afterward.
+  API ready, metrics available, node CPU 192m (3%) at 12:10:10 KST.

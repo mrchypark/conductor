@@ -334,7 +334,7 @@ func writeExecutionError(w http.ResponseWriter, err error) {
 		}})
 		return
 	}
-	if errors.Is(err, rhiza.ErrNotReady) || errors.Is(err, rhiza.ErrDurabilityUnavailable) {
+	if errors.Is(err, rhiza.ErrNotReady) || errors.Is(err, rhiza.ErrDurabilityUnavailable) || errors.Is(err, rhiza.ErrQuorumUnavailable) {
 		writeError(w, http.StatusServiceUnavailable, "storage unavailable")
 		return
 	}

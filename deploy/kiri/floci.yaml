@@ -8,6 +8,7 @@ spec:
   automountServiceAccountToken: false
   containers:
     - name: floci
+      resources: {requests: {cpu: 100m, memory: 128Mi}}
       readinessProbe:
         tcpSocket: {port: 4566}
         periodSeconds: 2
