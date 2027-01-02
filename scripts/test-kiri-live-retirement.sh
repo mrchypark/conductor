@@ -28,7 +28,7 @@ fixture=$(jq -nc '
 validate() {
     jq -ec --arg ns test --arg source blue --arg target green \
         --arg blueName blue --arg greenName green --arg phase "$1" \
-        --argjson began "$began" --argjson ended "$ended" \
+        --argjson crRead "$cr_read" --argjson began "$began" --argjson ended "$ended" \
         --argjson clusters "$clusters" --argjson prior "$prior" -f "$filter" <<EOF_JSON
 $2
 EOF_JSON
@@ -36,6 +36,7 @@ EOF_JSON
 
 observe() {
     began="[$((1767225600 + $1)),${3:-0}]"
+    cr_read=$began
     ended="[$((1767225600 + $2)),${4:-0}]"
 }
 observe 0 1
@@ -97,7 +98,20 @@ reject 'missing Green PDB' '.items |= .[2:3]' 5 'expected PDB green'
 
 absent='.items |= .[2:]'
 complete=$clusters
-observe 90 91
+prior="[$cleaned]"
+observe 100 101
+validate cleaned "$green" | jq -e --argjson first "$cleaned" '.==$first' >/dev/null
+clusters=$(printf '%s\n' "$complete" | jq -c '.[0].items[0].status.retired.cleanedAt="2026-01-01T00:01:31Z"')
+reject 'cleanedAt changed after readback' "$absent" 5 'Blue cleanedAt changed'
+clusters=$(printf '%s\n' "$complete" | jq -c '.[0].items[0].status.retired.retiredAt="2025-12-31T23:59:59Z"')
+reject 'retiredAt changed after readback' "$absent" 5 'Green or retirement changed'
+clusters=$complete
+reject 'Blue returned after readback' '.' 10 'waiting for Blue cleanup'
+prior="[$retained]"
+observe 86 94
+clusters=$(printf '%s\n' "$complete" | jq -c '.[0].items[0].status.retired.cleanedAt="2026-01-01T00:01:33Z"')
+reject 'CR at 86s, resources 86-94s, cleanedAt 93s' "$absent" 5 'future Blue cleanedAt'
+observe 91 94
 for stamp in 33Z 33.000000001+00:00 60Z 32.999999999Z; do
     clusters=$(printf '%s\n' "$complete" | jq -c --arg stamp "$stamp" '
         .[0].items[0].status.retired.cleanedAt=("2026-01-01T00:01:"+$stamp)')

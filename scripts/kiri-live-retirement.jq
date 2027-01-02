@@ -59,6 +59,7 @@ cluster($source) as $blue
       elif $phase=="cleaned" then
         $prior[0] as $saved
         | check($active==$saved.green and $r.retiredAt==$saved.retiredAt; "Green or retirement changed")
+        | check($saved.blueAbsent!=true or $r.cleanedAt==$saved.cleanedAt; "Blue cleanedAt changed")
         | [.items[] | select(.metadata.name==$blueName or .metadata.name==($blueName+"-pdb") or
               .metadata.uid==$saved.blue.deployment.uid or .metadata.uid==$saved.blue.pdb.uid or
               .metadata.labels["rhiza.mrchypark.dev/cluster-uid"]==$source or
@@ -70,13 +71,13 @@ cluster($source) as $blue
         | ($r.retiredAt|utc) as $start
         | ($start | .[0]+=85) as $lower
         | ($start | .[0]+=90) as $deadline
-        | check($began <= $ended; "clock moved backwards")
+        | check($crRead <= $began and $began <= $ended; "clock moved backwards")
         | check($ended >= $deadline or ($r.deploymentCleaned==false and $r.cleanedAt==null);
                 "invalid Blue cleanup status before retention deadline")
         | if $r.cleanedAt!=null then
             ($r.cleanedAt|utc) as $cleaned
             | check($cleaned >= $deadline; "early Blue cleanedAt")
-            | check($cleaned < ($ended | .[0]+=2); "future Blue cleanedAt")
+            | check($cleaned < ($crRead | .[0]+=2); "future Blue cleanedAt")
           else . end
         # Only a read completed before the deadline proves premature loss.
         | if $ended < $deadline then
@@ -94,7 +95,7 @@ cluster($source) as $blue
           else
             check($r.deploymentCleaned==true and $r.cleanedAt!=null;
                   "Blue cleanup not confirmed after retention")
-            | {blueAbsent:true,retained:$saved.retained,cleanedAt:$r.cleanedAt,green:$active}
+            | $saved + {blueAbsent:true,cleanedAt:$r.cleanedAt}
           end
       else error("unknown retirement phase") end
   end

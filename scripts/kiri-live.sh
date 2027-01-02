@@ -17,6 +17,7 @@ live_resources() {
     kc get deployments.apps,poddisruptionbudgets.policy -o json >"$tmp/live-resources" || exit 1
     live_ended=$(live_clock) || exit 1
     jq -ec --arg ns "$ns" --arg source "$source_uid" --arg target "${live_target:-}" \
+        --argjson crRead "${live_cr_read:-null}" \
         --argjson began "$live_began" --argjson ended "$live_ended" \
         --arg blueName "$live_blue_name" --arg greenName "${live_green_name:-}" --arg phase "$1" \
         --slurpfile clusters "$tmp/live-clusters" --slurpfile prior "$2" \
@@ -186,6 +187,7 @@ live_no_handoff() {
 
 live_cr_ready() {
     kc get rhizaclusters -o json >"$tmp/live-clusters" || exit 1
+    live_cr_read=$(live_clock) || exit 1
     jq -e --arg source "$source_uid" --arg target "$live_target" --arg generation "$live_generation" \
         --arg image "$green_image" --arg phase "$1" '
         def nonblank: type=="string" and test("\\S");
@@ -325,6 +327,9 @@ live_no_handoff
 live_final_generation=$(live_service)
 [ "$live_final_generation" = "$live_generation" ] || { echo 'Service generation changed' >&2; exit 1; }
 [ "$(jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]' "$tmp/live-service")" = "$live_target" ]
+mv "$tmp/live-cleaned.json" "$tmp/live-confirmed.json" || exit 1
+live_cr_ready final || { echo "lost retirement evidence after readback" >&2; exit 1; }
+live_resources cleaned "$tmp/live-confirmed.json" || { echo "lost cleanup evidence after readback" >&2; exit 1; }
 jq -e --arg source "$source_uid" --arg target "$live_target" --arg uid "$service_uid" \
     --slurpfile before "$tmp/live-service-before" --slurpfile svc "$tmp/live-service" '
     def ann($key): .metadata.annotations["rhiza.mrchypark.dev/"+$key];
