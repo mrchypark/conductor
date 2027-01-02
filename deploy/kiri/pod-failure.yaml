@@ -1,0 +1,11 @@
+apiVersion: chaos-mesh.org/v1alpha1
+kind: PodChaos
+metadata: {name: conductor-once}
+spec:
+  action: pod-kill
+  mode: all
+  gracePeriod: 1
+  selector:
+    namespaces: [NS_ID]
+    pods:
+      NS_ID: [VICTIMS]

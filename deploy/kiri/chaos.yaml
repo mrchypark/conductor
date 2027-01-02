@@ -44,6 +44,7 @@ spec:
       secret: {secretName: chaos-tls}
   containers:
     - name: manager
+      resources: {requests: {cpu: 5m, memory: 32Mi}}
       image: ghcr.io/chaos-mesh/chaos-mesh@sha256:091b906a0b13f9c300232fb3dbd2b09680d8a443dfb3cb5deaf7ab032f6ed1b6
       command: [/usr/local/bin/chaos-controller-manager]
       env:

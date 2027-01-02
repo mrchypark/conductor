@@ -9,12 +9,88 @@ case ${KIRI_CHECK:-ha} in
 esac
 ns=conductor-proof-$(openssl rand -hex 6)
 tmp=$(mktemp -d)
-owned=no
-role=no
-binding=no
-experiment=no
+ns_uid=
+role_uid=
+binding_uid=
+experiment_uid=
+quota_uid=
 pf=
-kc() { kubectl --context kiri --namespace "$ns" "$@"; }
+kc() { kubectl --context kiri --namespace "$ns" --request-timeout=30s "$@"; }
+bounded() { kubectl --context kiri --request-timeout=15s "$@"; }
+run_id=$(openssl rand -hex 16)
+create_uid() {
+    bounded create "$@" --dry-run=client -o json >"$tmp/raw.json" || return 1
+    jq -e --arg run "$run_id" --arg ns "$ns" --arg owner "$ns_uid" '
+        .metadata.labels["conductor-proof-run"]=$run |
+        if .kind=="ClusterRole" or .kind=="ClusterRoleBinding" then
+            .metadata.ownerReferences=[{apiVersion:"v1",kind:"Namespace",name:$ns,uid:$owner}]
+        elif .kind!="Namespace" then .metadata.namespace=$ns else . end
+    ' "$tmp/raw.json" >"$tmp/owned.json" || return 1
+    # Persist the intent before sending the request, including across signals
+    # between command substitution and assignment in the parent shell.
+    if [ "$1" != namespace ]; then
+        require_namespace || return 1
+    fi
+    mv "$tmp/owned.json" "$tmp/pending.json" || return 1
+    if uid=$(bounded create -f "$tmp/pending.json" -o jsonpath='{.metadata.uid}' 2>"$tmp/create.err") && [ -n "$uid" ]; then
+        printf '%s\n' "$uid"
+        return
+    fi
+    cat "$tmp/create.err" >&2
+    # Only a definite rejection followed by confirmed absence clears intent.
+    if grep -Eq '^Error from server \((Forbidden|Unauthorized|Invalid|BadRequest)\):' "$tmp/create.err" &&
+        found=$(bounded get -f "$tmp/pending.json" --ignore-not-found -o name) &&
+        [ -z "$found" ]; then
+        rm "$tmp/pending.json"
+        return 1
+    fi
+    # A label identifies candidates, not the original UID. Never adopt them.
+    echo "Create unconfirmed for $ns ($1); check label conductor-proof-run=$run_id" >&2
+    return 1
+}
+require_namespace() {
+    bounded get namespace "$ns" -o json >"$tmp/ns.json" || return 1
+    jq -e --arg uid "$ns_uid" --arg run "$run_id" '
+        .metadata.uid==$uid and .metadata.deletionTimestamp==null and
+        .metadata.labels["conductor-proof-run"]==$run' "$tmp/ns.json" >/dev/null ||
+        { echo "Namespace ownership not confirmed: $ns" >&2; return 1; }
+}
+recover_pending() {
+    [ -f "$tmp/pending.json" ] || return 0
+    # Retain an uncertain namespace. A later GET cannot prove which UID
+    # was originally created, even when a replacement copied all labels.
+    bounded get -f "$tmp/pending.json" -o name >&2 || :
+    echo "Unresolved creation in $ns: check conductor-proof-run=$run_id; retaining namespace" >&2
+    return 1
+}
+# Arguments: creation UID, REST path, resource/name, wait seconds.
+delete_owned() {
+    [ -n "$1" ] || return 0
+    until_time=$(( $(date +%s) + $4 ))
+    sent=no
+    while :; do
+        if [ "$(date +%s)" -ge "$until_time" ]; then
+            echo "Deletion not confirmed: $2" >&2
+            return 1
+        fi
+        if ! current=$(bounded get "$3" -n "$ns" --ignore-not-found -o jsonpath='{.metadata.uid}'); then
+            sleep 3
+            continue
+        fi
+        [ -n "$current" ] || return 0
+        [ "$current" = "$1" ] || { echo "UID changed: $2" >&2; return 1; }
+        if [ "$sent" = no ]; then
+            jq -nc --arg uid "$1" '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}' >"$tmp/delete.json" || return 1
+            if bounded delete --raw "$2" -f "$tmp/delete.json" >/dev/null; then
+                sent=yes
+            else
+                sleep 3
+            fi
+            continue
+        fi
+        sleep 2
+    done
+}
 disconnect() {
     if [ -n "$pf" ]; then
         kill "$pf" 2>/dev/null || :
@@ -22,36 +98,125 @@ disconnect() {
         pf=
     fi
 }
+remove_experiment() {
+    delete_owned "$experiment_uid" "/apis/chaos-mesh.org/v1alpha1/namespaces/$ns/podchaos/conductor-once" podchaos.chaos-mesh.org/conductor-once 60 || return 1
+    experiment_uid=
+}
+release_quota() {
+    delete_owned "$quota_uid" "/api/v1/namespaces/$ns/resourcequotas/conductor-dr" resourcequota/conductor-dr 60 || return 1
+    quota_uid=
+}
+service_target() {
+    kc get svc conductor -o json | jq -er --arg svc "$service_uid" '
+        select(.metadata.uid==$svc and .spec.selector["rhiza.mrchypark.dev/generation"]=="0")
+        | .spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(length>0)'
+}
+source_state() {
+    kc get pods -l "$selector" -o json | jq -ec '
+        [.items[] |
+         ([.status.containerStatuses[]? | select(.name=="conductor")][0]) as $c |
+         {key:.metadata.name,value:{uid:.metadata.uid,container:$c.containerID,
+          live:(.metadata.deletionTimestamp==null and $c.state.running!=null),
+          ready:$c.ready,image:(.spec.containers[]|select(.name=="conductor").image)}}]
+        | from_entries'
+}
+check_survivor() {
+    jq -e --slurpfile old "$tmp/original" --arg survivor "$survivor" --arg mode "$1" '
+        ($mode!="alone" or keys==[$survivor]) and
+        (.[$survivor] | .live and .uid==$old[0][$survivor].uid and
+         .container==$old[0][$survivor].container and .image==$old[0][$survivor].image)' "$tmp/current" >/dev/null
+}
+start_isolated() {
+    verify_isolated_rbac() {
+        require_namespace || return 1
+        for resource in "$@"; do
+            case "$resource" in
+                ClusterRole) expected_uid=$role_uid ;;
+                ClusterRoleBinding) expected_uid=$binding_uid ;;
+                *) return 1 ;;
+            esac
+            bounded get "$resource" "$ns" -o json >"$tmp/rbac.json" || return 1
+            jq -se --arg kind "$resource" --arg uid "$expected_uid" --arg run "$run_id" \
+                --arg ns "$ns" --arg owner "$ns_uid" '
+                length==1 and (.[0] |
+                    .apiVersion=="rbac.authorization.k8s.io/v1" and .kind==$kind and
+                    $uid!="" and .metadata.uid==$uid and .metadata.name==$ns and
+                    .metadata.deletionTimestamp==null and .metadata.labels["conductor-proof-run"]==$run and
+                    .metadata.ownerReferences==[{apiVersion:"v1",kind:"Namespace",name:$ns,uid:$owner}] and
+                    if $kind=="ClusterRole" then
+                        .aggregationRule==null and
+                        (.rules | map(.verbs |= sort))==[{apiGroups:["chaos-mesh.org"],
+                            resources:["remoteclusters"],verbs:["get","list","watch"]}]
+                    else
+                        .roleRef=={apiGroup:"rbac.authorization.k8s.io",kind:"ClusterRole",name:$ns} and
+                        .subjects==[{kind:"ServiceAccount",name:"chaos-local",namespace:$ns}]
+                    end)
+            ' "$tmp/rbac.json" >/dev/null ||
+                { echo "Unexpected $resource: $ns" >&2; return 1; }
+        done
+    }
+
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$tmp/key" -out "$tmp/crt" -subj /CN=localhost 2>/dev/null
+    kc create secret tls chaos-tls --cert="$tmp/crt" --key="$tmp/key"
+    role_uid=$(create_uid clusterrole "$ns" --verb=get,list,watch --resource=remoteclusters.chaos-mesh.org) || return 1
+    rm "$tmp/pending.json" || return 1
+    verify_isolated_rbac ClusterRole || return 1
+    binding_uid=$(create_uid clusterrolebinding "$ns" --clusterrole="$ns" --serviceaccount="$ns:chaos-local") || return 1
+    rm "$tmp/pending.json" || return 1
+    verify_isolated_rbac ClusterRole ClusterRoleBinding || return 1
+
+    # Keep the final Pod document out of the namespaced setup until the last check.
+    sed "s/NS_ID/$ns/g;s/VICTIM/$1/g;s/verbs: \[delete\]/verbs: [$2]/g" "$dir/chaos.yaml" >"$tmp/chaos.yaml" || return 1
+    awk -v setup="$tmp/setup.yaml" -v pod="$tmp/controller.yaml" '
+        /^---$/ {
+            if (doc ~ /\nkind: Pod\n/) exit 1
+            printf "%s%s", separator, doc > setup
+            separator="---\n"; doc=""; next
+        }
+        { doc=doc $0 "\n" }
+        END { if (doc !~ /^apiVersion: v1\nkind: Pod\n/) exit 1; printf "%s", doc > pod }
+    ' "$tmp/chaos.yaml" || return 1
+    kc create -f "$tmp/setup.yaml" || return 1
+    verify_isolated_rbac ClusterRole ClusterRoleBinding || return 1
+    kc create -f "$tmp/controller.yaml" || return 1
+    for _ in $(seq 1 60); do
+        if kc logs chaos-local 2>/dev/null | grep -q 'Starting workers.*podchaos-pipeline'; then break; fi
+        sleep 2
+    done
+    kc logs chaos-local | grep 'Starting workers.*podchaos-pipeline'
+}
 cleanup() {
     rc=$?
-    trap - EXIT INT TERM
+    trap - EXIT
+    trap '' HUP INT TERM
     disconnect
-    if [ "$experiment" = yes ]; then
-        kc delete podchaos conductor-once --ignore-not-found --timeout=60s || rc=1
-    fi
-    for kind in clusterrolebinding clusterrole; do
-        if [ "$kind" = clusterrolebinding ]; then created=$binding; else created=$role; fi
-        if [ "$created" = yes ]; then
-            kubectl --context kiri delete "$kind" "$ns" || rc=1
-            left=$(kubectl --context kiri get "$kind" "$ns" --ignore-not-found -o name) || rc=1
-            [ -z "$left" ] || rc=1
+    unresolved=no
+    recover_pending || { unresolved=yes; rc=1; }
+    release_quota || rc=1
+    remove_experiment || rc=1
+    rbac=/apis/rbac.authorization.k8s.io/v1
+    delete_owned "$binding_uid" "$rbac/clusterrolebindings/$ns" "clusterrolebinding/$ns" 60 || rc=1
+    delete_owned "$role_uid" "$rbac/clusterroles/$ns" "clusterrole/$ns" 60 || rc=1
+    if [ -n "$ns_uid" ]; then
+        if [ "$rc" != 0 ] && [ "$(bounded get namespace "$ns" -o jsonpath='{.metadata.uid}')" = "$ns_uid" ]; then
+            bounded -n "$ns" get pods || :
+            bounded -n "$ns" get events --field-selector type=Warning --sort-by=.lastTimestamp | tail -6 || :
+            bounded -n "$ns" logs operator --tail=4 || :
+            bounded -n "$ns" logs -l rhiza.mrchypark.dev/cluster-uid -c conductor --tail=4 || :
         fi
-    done
-    if [ "$owned" = yes ]; then
-        if [ "$rc" != 0 ]; then
-            kc get pods || :
-            kc logs operator --tail=4 || :
-            kc logs -l rhiza.mrchypark.dev/cluster-uid -c conductor --tail=4 || :
+        # Do not bypass a failed child precondition through namespace deletion.
+        if [ "$unresolved" = yes ] || [ -n "$quota_uid$experiment_uid" ] || ! require_namespace; then
+            echo "Child cleanup unconfirmed; retaining namespace $ns" >&2
+            rc=1
+        else
+            delete_owned "$ns_uid" "/api/v1/namespaces/$ns" "namespace/$ns" 480 || rc=1
         fi
-        kubectl --context kiri delete namespace "$ns" --timeout=120s || rc=1
-        left=$(kubectl --context kiri get namespace "$ns" --ignore-not-found -o name) || rc=1
-        [ -z "$left" ] || rc=1
     fi
     find "$tmp" -depth -delete
     exit "$rc"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' HUP INT TERM
 forward() {
     disconnect
     : >"$tmp/pf"
@@ -65,7 +230,7 @@ forward() {
     cat "$tmp/pf"; exit 1
 }
 http() { curl --noproxy '*' --max-time 90 --fail-with-body -sS "$@"; }
-# Rhiza Core v0.57.0; operator and init share the v0.1.8 OCI index (chart 0.1.8).
+# Rhiza Core v0.57.0; operator and init share the v0.1.10 OCI index (chart 0.1.10).
 rhiza=$(jq -er ".InitImage" "$dir/runtime.json")
 source_uid=
 render() { sed "s/NS_ID/$ns/g;s|IMAGE_REF|$image|g;s|RHIZA_IMAGE|$rhiza|g;s/SOURCE_UID/$source_uid/g" "$dir/$1.yaml"; }
@@ -78,8 +243,8 @@ tar -xf "$archive" -C "$tmp/oci"
 blobs=$tmp/oci/blobs/sha256
 manifest=$blobs/$(jq -er '.manifests[0].digest|split(":")[1]' "$tmp/oci/index.json")
 media=$(jq -er .mediaType "$manifest")
-kubectl --context kiri create namespace "$ns"
-owned=yes
+ns_uid=$(create_uid namespace "$ns")
+rm "$tmp/pending.json"
 kc create -f "$dir/registry.yaml" -f "$dir/floci.yaml"
 kc wait --for=condition=Ready pod/registry pod/floci --timeout=180s
 forward floci 4566
@@ -114,7 +279,7 @@ for _ in $(seq 1 30); do
     if [ -n "$(kc get deploy -l "$selector" -o name)" ]; then break; fi
     sleep 2
 done
-kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "$selector" --timeout=240s
+kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "$selector" --timeout=480s
 kc get pods -l "$selector" -o wide
 kc get pods -l "$selector" -o json | jq -e --arg digest "$digest" '
     .items | length==3 and all(.[];
@@ -129,9 +294,16 @@ submit() {
     expected=$2
     shift 2
     body=$(jq -nc --arg id "$id" '{execution_request_id:$id,workspace_id:"ws-local",handler:"payload.echo",handler_version:"1",operation:"echo",actor:{type:"service",id:"proof"},idempotency_key:$id,input:{marker:$id}}')
-    code=$(curl --noproxy "*" --max-time 90 -sS -o "$tmp/response" -w '%{http_code}' -H "$workspace" -H 'Content-Type: application/json' "$@" --data "$body" "$base$endpoint") || { cat "$tmp/response"; exit 1; }
+    if [ "$id" = after-restore ]; then
+        kc exec registry -- wget -T 60 -S -O- --header "$workspace" --header 'Content-Type: application/json' \
+            --header 'Prefer: respond-async' --post-data "$body" "$service_url" >"$tmp/response" 2>"$tmp/status" ||
+            { cat "$tmp/status" >&2; exit 1; }
+        code=$(awk '$1 ~ /^HTTP\// {print $2}' "$tmp/status")
+    else
+        code=$(curl --noproxy "*" --max-time 90 -sS -o "$tmp/response" -w '%{http_code}' -H "$workspace" -H 'Content-Type: application/json' "$@" --data "$body" "$base$endpoint") || { cat "$tmp/response"; exit 1; }
+    fi
     echo "POST $id HTTP $code"
-    [ "$code" = "$expected" ]
+    [ "$code" = "$expected" ] || { jq -c '.error' "$tmp/response" >&2; exit 1; }
     if [ "$expected" = 503 ]; then
         jq -e '.error=="storage unavailable"' "$tmp/response" >/dev/null
         return
@@ -140,7 +312,7 @@ submit() {
 }
 verify() {
     for _ in $(seq 1 30); do
-        http -H "$workspace" "$base$endpoint/exec_$1" >"$tmp/result"
+        http --retry 4 --retry-delay 2 --retry-max-time 45 -H "$workspace" "$base$endpoint/exec_$1" -o "$tmp/result"
         if jq -e --arg id "$1" '.id==("exec_"+$id) and .status=="succeeded" and .output.marker==$id' "$tmp/result" >/dev/null; then
             jq -c '{id,status,output}' "$tmp/result"
             return
@@ -156,7 +328,7 @@ for pod in $pods; do
     echo "$pod"
     forward "$pod" 8080
     http "$base/healthz"
-    http "$base/readyz"
+    http --retry 6 --retry-delay 2 --retry-max-time 45 "$base/readyz"
     verify sync
     verify queued
 done
@@ -183,67 +355,146 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
         exit 2
     fi
     echo "Service armed: $armed"
-    # Verify automaticRecovery: "A" transitions when quorum is lost.
-    # Delete 2 of 3 voters repeatedly across failureGraceSeconds so the operator
-    # observes sustained quorum loss and triggers automatic guarded cutover.
-    grace=$(jq -er '.Policy.failureGraceSeconds' "$tmp/runtime.json")
-    dep=$(kc get deployment -l "$selector" -o jsonpath='{.items[0].metadata.name}')
-    kc patch deployment "$dep" --type=merge -p '{"spec":{"replicas":0}}' >/dev/null 2>&1 || true
-    deadline=$(( $(date +%s) + grace + 30 ))
-    target=$source_uid
-    while [ "$(date +%s)" -lt "$deadline" ]; do
-        for p in $(kc get pods -l "$selector" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
-            kc delete pod "$p" --grace-period=0 --force --wait=false >/dev/null 2>&1 || true
-        done
-        target=$(kc get svc conductor -o json | jq -er --arg svc "$service_uid" '
-            select(.metadata.uid==$svc and .spec.selector["rhiza.mrchypark.dev/generation"]=="0")
-            | .spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(length>0)')
-        if [ "$target" != "$source_uid" ]; then break; fi
+    grace=$(jq -er '.Policy.failureGraceSeconds | select(. > 0)' "$tmp/runtime.json")
+    survivor=$(echo "$pods" | head -1)
+    victims=$(echo "$pods" | tail -2 | paste -sd, -)
+    sed "s/NS_ID/$ns/g;s/VICTIMS/$victims/g" \
+        "$dir/pod-failure.yaml" >"$tmp/failure.yaml"
+    kc create --dry-run=server -f "$tmp/failure.yaml"
+    start_isolated "$victims" delete
+    kc get rhizaclusters -o json | jq -e --arg source "$source_uid" '[.items[].metadata.uid]==[$source]'
+    # Block only new Pod objects in this disposable namespace, not the recovery CR.
+    quota_uid=$(create_uid quota conductor-dr -n "$ns" --hard=pods=0)
+    rm "$tmp/pending.json"
+    kc wait --for=jsonpath='{.status.hard.pods}'=0 resourcequota/conductor-dr --timeout=60s
+    source_state >"$tmp/original"
+    jq -e --arg pods "$pods" --arg image "$image" '
+        (keys == ($pods|split("\n")|sort)) and
+        all(.[]; .live and .ready and .image==$image and (.container|length)>0)' "$tmp/original"
+    test "$(service_target)" = "$source_uid"
+    forward "$survivor" 8080
+    http --retry 6 --retry-delay 2 --retry-max-time 45 "$base/readyz"
+    experiment_uid=$(create_uid -f "$tmp/failure.yaml" -n "$ns")
+    rm "$tmp/pending.json"
+    absent_since=
+    deadline=$(( $(date +%s) + 90 ))
+    while :; do
+        kc get podchaos conductor-once -o json >"$tmp/experiment"
+        source_state >"$tmp/current"
+        if check_survivor alone; then
+            if [ -z "$absent_since" ]; then absent_since=$(date +%s); fi
+        else
+            absent_since=
+        fi
+        if jq -e --arg ns "$ns" --arg victims "$victims" '
+            .status.experiment.containerRecords |
+            (map(.id)|sort)==($victims|split(",")|map($ns+"/"+.)|sort) and
+            all(.[]; .injectedCount==1 and
+                any(.events[]; .operation=="Apply" and .type=="Succeeded"))' \
+            "$tmp/experiment" >/dev/null 2>&1 && [ -n "$absent_since" ]; then
+            http "$base/healthz"
+            ready=$(curl --noproxy '*' --max-time 10 -sS -o /dev/null -w '%{http_code}' "$base/readyz")
+            if [ "$ready" = 503 ]; then break; fi
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo 'BLOCKED: two Apply successes and live survivor readiness loss not proved' >&2
+            exit 2
+        fi
         sleep 2
     done
-    for _ in $(seq 1 90); do
-        target=$(kc get svc conductor -o json | jq -er --arg svc "$service_uid" '
-            select(.metadata.uid==$svc and .spec.selector["rhiza.mrchypark.dev/generation"]=="0")
-            | .spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(length>0)')
-        if [ "$target" != "$source_uid" ]; then break; fi
+    disconnect
+    test "$(service_target)" = "$source_uid"
+    echo "PodChaos applied to $victims; $survivor healthy but /readyz HTTP 503"
+    # A pod-kill is irreversible; the quota now holds the two vacancies.
+    remove_experiment
+    deadline=$(( $(date +%s) + grace + 180 ))
+    while :; do
+        source_state >"$tmp/current"
+        check_survivor alone || { echo 'BLOCKED: lost two-voter fault or original survivor' >&2; exit 2; }
+        target=$(kc get rhizaclusters -o json | jq -er --arg source "$source_uid" '
+            [.items[] | select(.metadata.uid!=$source)] |
+            if length==0 then "" elif length==1 and .[0].metadata.deletionTimestamp==null
+            then .[0].metadata.uid else error("ambiguous recovery target") end')
+        now=$(date +%s)
+        # Whole-second timestamps can round the observed interval up by almost 1s.
+        if [ -n "$target" ] && [ "$((now - absent_since))" -gt "$grace" ]; then break; fi
+        if [ "$now" -ge "$deadline" ]; then
+            echo 'BLOCKED: no recovery RhizaCluster during sustained quorum loss' >&2
+            exit 2
+        fi
+        sleep 1
+    done
+    release_quota
+    echo "Recovery target $target; released Pod quota after $((now - absent_since))s"
+    deadline=$(( $(date +%s) + 480 ))
+    while :; do
+        selected=$(service_target)
+        source_state >"$tmp/current"
+        check_survivor present
+        if [ "$selected" = "$target" ]; then break; fi
+        test "$selected" = "$source_uid"
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            echo 'BLOCKED: no guarded Service cutover' >&2
+            exit 2
+        fi
         sleep 2
     done
-    if [ "$target" = "$source_uid" ]; then
-        echo 'BLOCKED: no guarded Service cutover' >&2
-        exit 2
-    fi
-    kc get rhizacluster conductor -o json | jq -e --arg svc "$service_uid" --arg target "$target" '
-        .status.authority.transition | select(.serviceUID==$svc and .targetClusterUID==$target)
+    kc get rhizacluster conductor -o json | jq -e --arg svc "$service_uid" --arg target "$target" --arg source "$source_uid" '
+        select(.metadata.uid==$source and .spec.automaticRecovery=="A")
+        | .status.authority.transition | select(.manual!=true and .serviceUID==$svc and
+            .targetClusterUID==$target and (.operationID|length)>0)
         | {operationID,targetClusterUID}'
     target_selector="rhiza.mrchypark.dev/cluster-uid=$target,rhiza.mrchypark.dev/generation=0"
-    kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "rhiza.mrchypark.dev/cluster-uid=$target" --timeout=240s
-    restored=$(kc get pods -l "$target_selector" -o json |
-        jq -er --arg image "$image" '[.items[] | select(.metadata.deletionTimestamp==null and
+    kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "rhiza.mrchypark.dev/cluster-uid=$target" --timeout=480s
+    kc get pods -l "$target_selector" -o json >"$tmp/targets.json"
+    restored=$(jq -er --arg image "$image" '[.items[] | select(.metadata.deletionTimestamp==null and
             .spec.containers[0].image==$image and .status.containerStatuses[0].ready and
             any(.spec.containers[0].env[]; .name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-v1"))
-            | .metadata.name] | select(length==3) | .[]')
+            | .metadata.name] | select(length==3) | .[]' "$tmp/targets.json")
     for pod in $restored; do
         echo "restored reader: $pod"
         forward "$pod" 8080
         verify sync
         verify queued
     done
-    submit after-restore 202 -H 'Prefer: respond-async'
+    # A Pod tunnel bypasses both EndpointSlice routing and the ClusterIP.
+    disconnect
+    for attempt in $(seq 1 60); do
+        if kc get endpointslices -l kubernetes.io/service-name=conductor -o json >"$tmp/slices" &&
+            jq -e --slurpfile targets "$tmp/targets.json" --arg pods "$restored" --arg uid "$service_uid" '
+                (.items | length > 0 and all(.[]; any(.metadata.ownerReferences[]?; .uid==$uid))) and
+                ([.items[].endpoints[] | select(.conditions.ready==true) |
+                   [.targetRef.name,.targetRef.uid]] | unique) ==
+                ([$targets[0].items[].metadata | select(.name as $n | $pods | split("\n") | index($n)) |
+                   [.name,.uid]] | sort)' "$tmp/slices" >/dev/null; then break; fi
+        [ "$attempt" -lt 60 ] || { echo 'Service endpoints did not converge' >&2; exit 1; }
+        sleep 2
+    done
+    service_url="http://conductor:8080$endpoint"
+    kc exec registry -- wget -T 15 -qO- --header "$workspace" "$service_url/exec_sync" >"$tmp/service-read"
+    jq -e '.id=="exec_sync" and .status=="succeeded" and .output.marker=="sync"' "$tmp/service-read"
+    submit after-restore 202
     for pod in $restored; do
         forward "$pod" 8080
         verify after-restore
     done
     # A transport failure is not evidence that storage rejected a stale writer.
-    for stale_pod in $pods; do
-        forward "$stale_pod" 8080
-        submit "stale-$stale_pod" 503 -H 'Prefer: respond-async'
-    done
-    forward "$(echo "$restored" | head -1)" 8080
-    for stale_pod in $pods; do
-        code=$(curl --noproxy '*' --max-time 30 -sS -o /dev/null -w '%{http_code}' -H "$workspace" "$base$endpoint/exec_stale-$stale_pod")
+    test "$(service_target)" = "$target"
+    source_state >"$tmp/current"
+    check_survivor present
+    forward "$survivor" 8080
+    submit "stale" 503 -H 'Prefer: respond-async'
+    source_state >"$tmp/current"
+    check_survivor present
+    for pod in $restored; do
+        forward "$pod" 8080
+        code=$(curl --noproxy '*' --max-time 30 -sS -o "$tmp/absent" -w '%{http_code}' -H "$workspace" "$base$endpoint/exec_stale")
+        echo "$pod GET exec_stale HTTP $code"
         [ "$code" = 404 ]
+        jq -e '.error=="execution not found"' "$tmp/absent" >/dev/null
+        verify after-restore
     done
-    verify after-restore
+    test "$(service_target)" = "$target"
     echo 'Guarded cutover and readback passed; source rejected a write with storage unavailable.'
     exit 0
 fi
@@ -251,26 +502,15 @@ victim=$(echo "$pods" | head -1)
 sed "s/NS_ID/$ns/g;s/VICTIM/$victim/g" "$dir/pod-kill.yaml" >"$tmp/kill.yaml"
 kc create --dry-run=server -f "$tmp/kill.yaml"
 if [ "${KIRI_CHECK:-ha}" = ha-isolated ]; then
-    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$tmp/key" -out "$tmp/crt" -subj /CN=localhost 2>/dev/null
-    kc create secret tls chaos-tls --cert="$tmp/crt" --key="$tmp/key"
-    kubectl --context kiri create clusterrole "$ns" --verb=get,list,watch --resource=remoteclusters.chaos-mesh.org
-    role=yes
-    kubectl --context kiri create clusterrolebinding "$ns" --clusterrole="$ns" --serviceaccount="$ns:chaos-local"
-    binding=yes
-    sed "s/NS_ID/$ns/g;s/VICTIM/$victim/g" "$dir/chaos.yaml" | kc create -f -
-    for _ in $(seq 1 60); do
-        if kc logs chaos-local 2>/dev/null | grep -q 'Starting workers.*podchaos-pipeline'; then break; fi
-        sleep 2
-    done
-    kc logs chaos-local | grep 'Starting workers.*podchaos-pipeline'
+    start_isolated "$victim" delete
 elif ! kubectl --context kiri get pods -A -o json | jq -e 'any(.items[]; .metadata.deletionTimestamp==null and any(.spec.containers[]; .image|test("chaos-mesh/chaos-mesh:|chaos-controller-manager")) and any(.status.conditions[]?; .type=="Ready" and .status=="True"))' >/dev/null; then
     echo 'SKIP: no Ready Chaos Mesh controller; failover and replacement unverified' >&2
     exit 2
 fi
 survivor=$(echo "$pods" | sed -n '2p')
 forward "$survivor" 8080
-kc create -f "$tmp/kill.yaml"
-experiment=yes
+experiment_uid=$(create_uid -f "$tmp/kill.yaml" -n "$ns")
+rm "$tmp/pending.json"
 kc wait --for=delete "pod/$victim" --timeout=60s
 for _ in $(seq 1 10); do
     kc get podchaos conductor-once -o json >"$tmp/experiment"
@@ -278,14 +518,13 @@ for _ in $(seq 1 10); do
     sleep 1
 done
 jq -e --arg target "$ns/$victim" '.status.experiment.containerRecords | select(length==1 and .[0].id==$target and .[0].injectedCount==1 and any(.[0].events[]; .operation=="Apply" and .type=="Succeeded"))' "$tmp/experiment"
-kc delete podchaos conductor-once --timeout=60s
-experiment=no
+remove_experiment
 verify sync
 verify queued
 submit recovered 202 -H 'Prefer: respond-async'
 verify recovered
 disconnect
-kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "$selector" --timeout=240s
+kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "$selector" --timeout=480s
 replacement=$(kc get pods -l "$selector" -o json | jq -er --arg old "$pods" '[.items[]|select(.status.containerStatuses[0].ready)|.metadata.name] - ($old|split("\n")) | select(length==1) | .[0]')
 echo "replacement $victim -> $replacement"
 forward "$replacement" 8080

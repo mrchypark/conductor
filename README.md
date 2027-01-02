@@ -180,7 +180,7 @@ document for the runtime constraints.
 ## Persistence, HA, and migration
 
 For operator-managed HA, see the [Kiri Embedded GuardOnly profile](deploy/kiri/README.md).
-With Rhiza Core v0.57.0 and operator v0.1.8 (chart 0.1.8), Conductor hosts managed SQL and answers operator
+With Rhiza Core v0.57.0 and operator v0.1.10 (chart 0.1.10), Conductor hosts managed SQL and answers operator
 challenges on `/recovery/probe` on its application listener. Allow the operator
 to reach this path directly; do not expose it through public ingress. The probe
 uses Rhiza authentication and a fresh nonce, not application credentials or
