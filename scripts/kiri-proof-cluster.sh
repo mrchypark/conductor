@@ -6,32 +6,60 @@ cd "$(dirname "$0")/.."
 fail() { echo "kiri-proof: $*" >&2; exit 1; }
 case ${KIRI_CHECK:-} in dr|ha-isolated) ;; *) fail 'set KIRI_CHECK=dr or ha-isolated' ;; esac
 [ "$#" = 1 ] && [ -f "$1" ] && [ -r "$1" ] || fail 'expected one readable OCI archive (relative to repo root or absolute)'
-image=rancher/k3s:v1.37.1-k3s1
+# rancher/k3s:v1.37.1-k3s1
+image=rancher/k3s@sha256:ca7f37d993d82ef0dcdcfecb2e0e2618ea541dbaffc620c8cedebe01a82acd0d
 dk() { docker --context kiri "$@"; }
+valid_id() {
+    case $1 in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#1}" = 64 ]
+}
+image_id=$(dk image inspect -f '{{.Id}}' "$image") || fail "missing local image: $image"
+if [ "${image_id#sha256:}" = "$image_id" ] || ! valid_id "${image_id#sha256:}"; then
+    fail 'invalid K3s image ID'
+fi
 owner=$(openssl rand -hex 12)
 name=conductor-proof-$owner
 label=conductor.proof.owner
+create_attempted=false
+cid=
+owned() {
+    identity=$(dk inspect --type container -f '{{.Id}} {{.Name}} {{index .Config.Labels "conductor.proof.owner"}}' -- "$1") &&
+        [ "$identity" = "$1 /$name $owner" ]
+}
+remove_owned() {
+    owned "$1" || { echo "cannot verify ownership of $1; refusing removal" >&2; return 1; }
+    if [ "$rc" != 0 ]; then
+        dk inspect -f "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}" "$1" || :
+        dk logs --tail 80 "$1" 2>&1 | grep -E "level=fatal|panic:" | cut -c1-130 || :
+    fi
+    dk rm -fv "$1" >/dev/null
+}
+cleanup_container() {
+    if [ -z "$cid" ]; then
+        # A lost create reply can precede visibility in the daemon. Never retry create.
+        for attempt in 1 2 3 4 5; do
+            if cid=$(dk ps -aq --no-trunc --filter "label=$label=$owner" --filter "name=^/$name$") &&
+                valid_id "$cid"; then
+                echo "recovered create ID: $cid" >&2
+                break
+            fi
+            cid=
+            [ "$attempt" = 5 ] || sleep 1
+        done
+        [ -n "$cid" ] || return 1
+    fi
+    remove_owned "$cid" || return 1
+    left=$(dk ps -aq --no-trunc --filter "label=$label=$owner") && [ -z "$left" ]
+}
 tmp=$(mktemp -d /tmp/conductor-proof.XXXXXXXX)
 cleanup() {
     rc=$?
     trap - EXIT
     trap '' HUP INT TERM
-    # Also find a container created just before an interrupted docker create returned.
-    ids=$(dk ps -aq --no-trunc --filter "label=$label=$owner") || rc=1
-    for id in $ids; do
-        if [ "$(dk inspect --type container -f '{{.Name}}' "$id")" = "/$name" ]; then
-            if [ "$rc" != 0 ]; then
-                dk inspect -f "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}" "$id" || :
-                dk logs --tail 80 "$id" 2>&1 | grep -E "level=fatal|panic:" |cut -c1-130 || :
-            fi
-            dk rm -fv "$id" >/dev/null || rc=1
-        else
-            echo "unexpected owner label on $id; refusing removal" >&2
-            rc=1
-        fi
-    done
-    left=$(dk ps -aq --filter "label=$label=$owner") || rc=1
-    [ -z "$left" ] || { echo "cleanup incomplete: $name" >&2; rc=1; }
+    if [ "$create_attempted" = true ] && ! cleanup_container; then
+        echo "cleanup unverified: name=$name $label=$owner id=${cid:-unknown}" >&2
+        rc=1
+    fi
     find "$tmp" -depth -delete || rc=1
     exit "$rc"
 }
@@ -60,11 +88,15 @@ done <"$tmp/names"
 
 export KUBECONFIG="$tmp/config"
 unset KUBERNETES_MASTER KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
-echo "starting isolated API"
-cid=$(dk create --pull=never --privileged --cpu-shares=1536 -e GOMAXPROCS=2 --name "$name" --label "$label=$owner" \
+echo "starting isolated API: name=$name $label=$owner"
+create_attempted=true
+created_id=$(dk create --pull=never --privileged --cpu-shares=1536 -e GOMAXPROCS=2 --name "$name" --label "$label=$owner" \
     -p 127.0.0.1::6443 "$image" server --disable=traefik,servicelb,metrics-server,local-storage)
-[ "$(dk inspect --type container -f '{{index .Config.Labels "conductor.proof.owner"}}' "$cid")" = "$owner" ] ||
-    fail 'container ownership mismatch'
+valid_id "$created_id" || fail 'invalid create response'
+cid=$created_id
+owned "$cid" || fail 'container ownership mismatch'
+[ "$(dk inspect --type container -f '{{.Image}}' "$cid")" = "$image_id" ] ||
+    fail 'K3s image ID mismatch'
 dk start "$cid" >/dev/null
 addr=$(dk port "$cid" 6443/tcp)
 printf '%s\n' "$addr" | grep -Eq '^127\.0\.0\.1:[0-9]+$' || fail 'unexpected API mapping'
@@ -93,7 +125,7 @@ uid=$(inside kubectl get ns kube-system -o jsonpath='{.metadata.uid}')
 cache=${KIRI_CACHE_CONTAINER:-}
 if [ -n "$cache" ]; then
     cache=$(dk inspect --type container -f '{{.Id}}' -- "$cache")
-    [ "$cache" != "$cid" ] && [ "$(dk inspect -f '{{.Config.Image}}' "$cache")" = "$image" ] ||
+    [ "$cache" != "$cid" ] && [ "$(dk inspect --type container -f '{{.Image}}' "$cache")" = "$image_id" ] ||
         fail 'expected a separate Kiri K3s cache container'
 fi
 seed() {

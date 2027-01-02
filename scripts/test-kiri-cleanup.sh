@@ -42,6 +42,7 @@ kubectl() {
             fi
             return 124 ;;
         get:-f)
+            case "$scenario" in quota-owner-*) return 1 ;; esac
             if [ "$scenario" = quota-forbidden ]; then
                 if [ "$*" = "get -f $tmp/pending.json --ignore-not-found -o name" ] && [ -f "$3" ]; then
                     touch "$root/absent"
@@ -70,7 +71,18 @@ kubectl() {
                 .metadata.uid=$uid | .metadata.labels["conductor-proof-run"]=$label
             ' "$root/server.json"
             return ;;
-        get:namespace) echo ns-uid; return ;;
+        get:namespace)
+            if [ "$5" = json ]; then
+                uid=ns-uid; label=mock-run
+                case "$scenario" in
+                    quota-owner-uid) uid=other ;;
+                    quota-owner-label) label=other ;;
+                esac
+                jq -nc --arg uid "$uid" --arg label "$label" '{metadata:{uid:$uid,labels:{"conductor-proof-run":$label}}}'
+            else
+                echo ns-uid
+            fi
+            return ;;
         get:pods|get:events|logs:*) return 0 ;;
         delete:--raw) resource=$3 ;;
         get:*) resource=$2 ;;
@@ -129,14 +141,19 @@ esac
 SH
 
 for scenario in timeout replaced ns quota-owned quota-foreign quota-unknown ns-owned ns-foreign ns-unknown \
-    quota-forbidden quota-replaced; do
+    quota-forbidden quota-replaced quota-owner-uid quota-owner-label; do
     run=$root/$scenario
     mkdir "$run"
     status=0
     sh "$root/run" "$run" "$scenario" 2>"$run/stderr" || status=$?
     if [ -s "$run/errors" ]; then cat "$run/errors" >&2; exit 1; fi
     test ! -d "$run/work"
-    if [ "$scenario" = quota-forbidden ]; then
+    if [ "${scenario#quota-owner-}" != "$scenario" ]; then
+        test "$status" = 1
+        grep -q 'Namespace ownership not confirmed' "$run/stderr"
+        test ! -e "$run/server.json"
+        test ! -e "$run/deletes"
+    elif [ "$scenario" = quota-forbidden ]; then
         test "$status" = 1
         test -f "$run/absent"
         echo ns >"$run/expected"

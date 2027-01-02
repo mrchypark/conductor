@@ -29,6 +29,9 @@ create_uid() {
     # Persist the intent before sending the request, including across signals
     # between command substitution and assignment in the parent shell.
     mv "$tmp/owned.json" "$tmp/pending.json" || return 1
+    if [ "$1" != namespace ]; then
+        require_namespace || return 1
+    fi
     if uid=$(bounded create -f "$tmp/pending.json" -o jsonpath='{.metadata.uid}' 2>"$tmp/create.err") && [ -n "$uid" ]; then
         printf '%s\n' "$uid"
         return
@@ -53,6 +56,13 @@ create_uid() {
     done
     echo "Create unconfirmed for $ns ($1); check label conductor-proof-run=$run_id" >&2
     return 1
+}
+require_namespace() {
+    bounded get namespace "$ns" -o json >"$tmp/ns.json" || return 1
+    jq -e --arg uid "$ns_uid" --arg run "$run_id" '
+        .metadata.uid==$uid and .metadata.deletionTimestamp==null and
+        .metadata.labels["conductor-proof-run"]==$run' "$tmp/ns.json" >/dev/null ||
+        { echo "Namespace ownership not confirmed: $ns" >&2; return 1; }
 }
 recover_pending() {
     [ -f "$tmp/pending.json" ] || return 0
@@ -417,11 +427,11 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
         | {operationID,targetClusterUID}'
     target_selector="rhiza.mrchypark.dev/cluster-uid=$target,rhiza.mrchypark.dev/generation=0"
     kc wait --for=jsonpath='{.status.readyReplicas}'=3 deployment -l "rhiza.mrchypark.dev/cluster-uid=$target" --timeout=480s
-    restored=$(kc get pods -l "$target_selector" -o json |
-        jq -er --arg image "$image" '[.items[] | select(.metadata.deletionTimestamp==null and
+    kc get pods -l "$target_selector" -o json >"$tmp/targets.json"
+    restored=$(jq -er --arg image "$image" '[.items[] | select(.metadata.deletionTimestamp==null and
             .spec.containers[0].image==$image and .status.containerStatuses[0].ready and
             any(.spec.containers[0].env[]; .name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-v1"))
-            | .metadata.name] | select(length==3) | .[]')
+            | .metadata.name] | select(length==3) | .[]' "$tmp/targets.json")
     for pod in $restored; do
         echo "restored reader: $pod"
         forward "$pod" 8080
@@ -431,17 +441,19 @@ if [ "${KIRI_CHECK:-ha}" = dr ]; then
     # A Pod tunnel bypasses both EndpointSlice routing and the ClusterIP.
     disconnect
     for attempt in $(seq 1 60); do
-        if kc get endpointslices -l kubernetes.io/service-name=conductor -o json |
-            jq -e --arg pods "$restored" --arg uid "$service_uid" '
+        if kc get endpointslices -l kubernetes.io/service-name=conductor -o json >"$tmp/slices" &&
+            jq -e --slurpfile targets "$tmp/targets.json" --arg pods "$restored" --arg uid "$service_uid" '
                 (.items | length > 0 and all(.[]; any(.metadata.ownerReferences[]?; .uid==$uid))) and
-                ([.items[].endpoints[] | select(.conditions.ready!=false) | .targetRef.name] |
-                 unique == ($pods | split("\n") | sort))' >/dev/null; then break; fi
+                ([.items[].endpoints[] | select(.conditions.ready==true) |
+                   [.targetRef.name,.targetRef.uid]] | unique) ==
+                ([$targets[0].items[].metadata | select(.name as $n | $pods | split("\n") | index($n)) |
+                   [.name,.uid]] | sort)' "$tmp/slices" >/dev/null; then break; fi
         [ "$attempt" -lt 60 ] || { echo 'Service endpoints did not converge' >&2; exit 1; }
         sleep 2
     done
     service_url="http://conductor:8080$endpoint"
-    kc exec registry -- wget -T 15 -qO- --header "$workspace" "$service_url/exec_sync" |
-        jq -e '.id=="exec_sync" and .status=="succeeded" and .output.marker=="sync"'
+    kc exec registry -- wget -T 15 -qO- --header "$workspace" "$service_url/exec_sync" >"$tmp/service-read"
+    jq -e '.id=="exec_sync" and .status=="succeeded" and .output.marker=="sync"' "$tmp/service-read"
     submit after-restore 202
     for pod in $restored; do
         forward "$pod" 8080
